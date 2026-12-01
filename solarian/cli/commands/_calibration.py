@@ -194,7 +194,7 @@ def module_running(module: Module, warning: str, confirm: bool = True):
     if module.needs_motor_calibration() and module.calibration:
         module.write_calibration()
     try:
-        module.initialize()
+        module.initialize_hardware()
         yield module
     except BaseException:
         # Releasing on the way out drops an arm without brakes, so the motors

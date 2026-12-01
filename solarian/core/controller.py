@@ -649,7 +649,7 @@ class Controller(EventHost, ABC):
         # initialize modules
         logger.info("Initializing modules")
         for module_name, module in self.modules.items():
-            module.initialize()
+            module.initialize_hardware()
             # A controller-side module publishes into a local ObservationBuffer,
             # which a fork does not carry, so in PROCESS mode every reader on
             # this side would poll an empty buffer forever.

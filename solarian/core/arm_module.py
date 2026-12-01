@@ -26,7 +26,7 @@ from solarian.core.clock_sync import synced_time
 from solarian.core.configs import SafeState
 from solarian.core.data import PosData
 from solarian.core.pose import compose_ee_delta
-from solarian.utils.trajectory_interpolator import JointTrajectoryInterpolator
+from solarian.utils.trajectory_interpolator import JointTrajectoryInterpolator, pose_distance
 
 logger = logging.getLogger("module")
 
@@ -44,6 +44,10 @@ _LIMIT_MARGIN_RAD = np.deg2rad(1.0)
 # Points along a moveL path checked against max_joint_speed. The joint rate is
 # taken per segment, so fewer would average a sharp peak away.
 _JOINT_SPEED_SAMPLES = 20
+# Seconds of travel at max_speed. An arm following its command trails it by its
+# latency and its motors' loop, well inside this; an arm further behind has
+# stopped following (blocked, or held back by max_joint_speed).
+_FOLLOWING_LAG_S = 0.25
 
 # Latch agreement in raw encoder ticks. STS/SMS are 4096 ticks/turn, so 60
 # is about 5 deg: above tremor between two reads, far below a wrap flip.
@@ -479,6 +483,15 @@ class ArmModule(ActuatorModule):
         )
         self.last_waypoint_time = t
 
+    def _fell_behind(self, t_now: float) -> bool:
+        """Whether the arm trails its commanded pose by more than following it explains."""
+        pos, rot = pose_distance(self.interp(t_now), self._read_current_pose())
+        speed = self._pose_speed_kwargs()
+        return (
+            pos > speed["max_pos_speed"] * _FOLLOWING_LAG_S
+            or rot > speed["max_rot_speed"] * _FOLLOWING_LAG_S
+        )
+
     def _clear_pose_interpolator(self) -> None:
         """Drop the pose trajectory so the next tick re-seeds from live FK."""
         self.interp = None
@@ -588,10 +601,13 @@ class ArmModule(ActuatorModule):
         )
         if target_time is None:
             return
-        if target_time <= self.last_waypoint_time:
-            # Unused tail of a previous chunk: splice from live FK so an
-            # untracked lookahead cannot yank the command back to the
-            # observation pose (the snap at overlapping replan).
+        if target_time <= self.last_waypoint_time and self._fell_behind(t_now):
+            # Replacing the unused tail of a previous chunk. The trim in
+            # schedule_waypoint continues from the commanded pose, as UMI does;
+            # restarting from the measured one while the arm follows would step
+            # the command back by its tracking lag on every chunk. Only an arm
+            # that stopped following restarts from live FK, so the replan does
+            # not hop from a lookahead it never reached.
             self.interp = None
             self._ensure_pose_interpolator(t_now)
         self.interp = self.interp.schedule_waypoint(

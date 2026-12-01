@@ -500,20 +500,33 @@ def test_schedule_l_discards_a_late_waypoint():
     np.testing.assert_array_equal(module.interp.times, seed_times)
 
 
-def test_replacing_unused_tail_splices_from_measured_pose():
-    """Overlapping replan must not hop from an untracked commanded lookahead."""
-    module = _bare_arm()
-    measured = np.array([0.04, 0.0, 0.0, 0.0, 0.0, 0.0])
-    module._read_current_pose = lambda: measured.copy()
-
+def _replan_halfway(module: ArmModule, trailing_m: float) -> tuple[float, np.ndarray]:
+    """Replace a chunk's tail halfway through it, the arm ``trailing_m`` behind its command."""
     module.scheduleL(np.array([0.20, 0.0, 0.0, 0.0, 0.0, 0.0]), time.time() + 1.0)
     far = module.last_waypoint_time
+    t = time.monotonic() + 0.5
+    commanded = module.interp(t)
+    measured = commanded - np.array([trailing_m, 0.0, 0.0, 0.0, 0.0, 0.0])
+    module._read_current_pose = lambda: measured.copy()
 
-    module.scheduleL(np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0]), time.time() + 0.15)
+    module.scheduleL(np.array([0.12, 0.0, 0.0, 0.0, 0.0, 0.0]), time.time() + 0.6, t_now=t)
 
     assert module.last_waypoint_time < far
-    start = module.interp(module.interp.times[0])
-    np.testing.assert_allclose(start[:3], measured[:3], atol=1e-5)
+    return t, commanded
+
+
+def test_replan_continues_from_the_command_while_the_arm_follows():
+    """Restarting from FK would step the command back by the lag on every chunk."""
+    module = _bare_arm()
+    t, commanded = _replan_halfway(module, trailing_m=0.02)
+    np.testing.assert_allclose(module.interp(t), commanded, atol=1e-6)
+
+
+def test_replan_restarts_from_measured_pose_once_the_arm_stops_following():
+    """Overlapping replan must not hop from a commanded lookahead the arm never reached."""
+    module = _bare_arm()
+    t, commanded = _replan_halfway(module, trailing_m=0.10)
+    np.testing.assert_allclose(module.interp(t)[:3], commanded[:3] - [0.10, 0.0, 0.0], atol=1e-6)
 
 
 def test_ik_tcp_survives_bind():

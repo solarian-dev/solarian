@@ -117,7 +117,7 @@ class _StubModule:
     def needs_motor_calibration(self):
         return False
 
-    def initialize(self):
+    def initialize_hardware(self):
         pass
 
     def disable_torque(self):

@@ -1396,7 +1396,7 @@ class Robot(EventHost, ABC):
             # worker_setup() initializes it there instead.
             if module.execution_mode.crosses_process_boundary:
                 continue
-            module.initialize()
+            module.initialize_hardware()
         logger.info("Robot initialized")
 
     def on_start(self):

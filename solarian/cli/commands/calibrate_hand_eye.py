@@ -1786,8 +1786,6 @@ def _offer_joint_zeros(arm, zeros) -> np.ndarray | None:
     calibration it connected with, so its reads stay in the old zeros for the
     rest of this run; the caller corrects them with what this returns.
     """
-    from dataclasses import replace
-
     from solarian.cli.commands._ik_common import counts_per_rev_resolver
     from solarian.core.ik.alignment import offset_ticks
 
@@ -1804,17 +1802,12 @@ def _offer_joint_zeros(arm, zeros) -> np.ndarray | None:
         cal = calibration[name]
         lo, hi = limits[name]
         ticks, applied[i] = offset_ticks(cal, lo, hi, zeros["delta"][i])
-        if arm.actuators[name].is_continuous:
-            calibration[name] = replace(cal, homing_offset=cal.homing_offset + ticks)
-        else:
-            calibration[name] = replace(
-                cal, range_min=cal.range_min + ticks, range_max=cal.range_max + ticks
-            )
-            cpr = cprs.get(name)
-            if calibration[name].range_min < 0 or (
-                cpr and calibration[name].range_max > cpr - 1
-            ):
-                off_encoder.append(name)
+        calibration[name] = arm.shift_zero(name, cal, ticks)
+        cpr = cprs.get(name)
+        if calibration[name].range_min < 0 or (
+            cpr and calibration[name].range_max > cpr - 1
+        ):
+            off_encoder.append(name)
         print(
             f"    {name:<16}{np.degrees(zeros['delta'][i]):+6.2f} deg +/- "
             f"{np.degrees(zeros['stderr'][i]):.2f}   ({ticks:+d} ticks)"

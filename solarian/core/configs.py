@@ -200,6 +200,12 @@ class ActuatorConfig(ComponentConfig):
     #: ``1`` inverts the normalized direction of this actuator. Written by
     #: ``solarian calibrate``.
     drive_mode: int | None = None
+    #: Motor settings written to this actuator every time its module
+    #: initializes, under the bus's own names: ``loc_kp`` or ``limit_cur`` on
+    #: Robstride, ``P_Coefficient`` on Feetech. They are written after the
+    #: module's own defaults, so they win, and they are not saved to the
+    #: motor's flash.
+    motor_params: dict[str, int | float] = {}
 
     @model_validator(mode="before")
     @classmethod

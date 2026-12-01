@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import yaml
+
 from solarian.core.actuator import Actuator, merge_actuator_config
 from solarian.core.configs import ActuatorConfig
 from solarian.core.ik.actuator import CartesianIKActuator
@@ -168,6 +170,41 @@ actuators:
     text = path.read_text(encoding="utf-8")
     assert "center_offset: -400" in text
     assert "homing_offset:" not in text
+
+
+def test_patch_keeps_an_actuators_motor_params(tmp_path: Path) -> None:
+    path = tmp_path / "arm.yaml"
+    path.write_text(
+        """\
+actuators:
+    shoulder_lift:
+        id: 2
+        center_offset: 0
+        motor_params:
+            limit_cur: 13.0
+            loc_kp: 20.0
+    elbow_flex:
+        id: 3
+        motor_params: {loc_kp: 20.0}
+""",
+        encoding="utf-8",
+    )
+    patch_actuator_fields(
+        str(path),
+        {"shoulder_lift": {"center_offset": -13, "drive_mode": 0}, "elbow_flex": {"drive_mode": 1}},
+    )
+    actuators = yaml.safe_load(path.read_text(encoding="utf-8"))["actuators"]
+    assert actuators["shoulder_lift"] == {
+        "id": 2,
+        "center_offset": -13,
+        "motor_params": {"limit_cur": 13.0, "loc_kp": 20.0},
+        "drive_mode": 0,
+    }
+    assert actuators["elbow_flex"] == {"id": 3, "motor_params": {"loc_kp": 20.0}, "drive_mode": 1}
+    assert ActuatorConfig.model_validate(actuators["shoulder_lift"]).motor_params == {
+        "limit_cur": 13.0,
+        "loc_kp": 20.0,
+    }
 
 
 def test_patch_top_level_mapping_inserts_home_before_actuators(tmp_path: Path) -> None:

@@ -133,6 +133,9 @@ actuators:
   <Property name="actuators.*.center_offset" type="int | None">
     Encoder-zero shift so Present travel is a linear window. Legacy yaml <code>homing_offset</code> is still read. See <a href="/docs/modules/calibration">Calibration</a>.
   </Property>
+  <Property name="actuators.*.motor_params" type="dict[str, int | float]">
+    Settings written to this motor every time the module initializes, under the bus's own names (<code>loc_kp</code> or <code>limit_cur</code> on Robstride, <code>P_Coefficient</code> on Feetech). They win over the module's own defaults and are not saved to the motor's flash. See <a href="#per-motor-settings">Per-motor settings</a>.
+  </Property>
   <Property name="interpolator_type" type="InterpolatorType">
     One of <code>joint</code>, <code>scalar</code>, or <code>pose</code>. Selects the trajectory interpolator used by the default <code>SCHEDULE_L / SCHEDULE_J</code> handler. See <a href="/docs/modules/scheduling-waypoints">Scheduling Waypoints</a>.
   </Property>
@@ -195,6 +198,34 @@ class ArmModule(Module):
 ```
 
 The base implementation is a no-op, so calling `super().initialize()` is optional but encouraged.
+
+### Per-motor settings
+
+A gain or current limit that differs from motor to motor goes in that actuator's `motor_params`, so the module code stays the same for every robot that uses it:
+
+```yaml {{ title: 'conf/modules/left_arm.yaml' }}
+actuators:
+  shoulder_lift:
+    id: 2
+    # ... port, sim_joint and calibration ...
+    motor_params: {limit_cur: 13.0, loc_kp: 20.0, spd_kp: 6.0, spd_ki: 0.02}
+```
+
+Each actuator's `motor_params` are written once `initialize()` returns. A motor that takes some settings only at one point of its bring-up, such as with torque off before it is enabled, needs them written there instead. Call `self.apply_motor_params()` at that point and they are not written again afterwards:
+
+```python
+class ArmModule(Module):
+    # ... actuators ...
+
+    def initialize(self):
+        super().initialize()
+        self.disable_torque()
+        self.configure_components({"run_mode": 5})  # the module's defaults
+        self.apply_motor_params()                   # each actuator's own, which win
+        self.enable_torque()
+```
+
+A motor keeps a written value until it is power-cycled. Removing a key from the yaml does not restore the motor's own value until then, so state every setting you have changed on every motor it applies to.
 
 ## The `control_step` method
 

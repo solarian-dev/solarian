@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -50,6 +51,17 @@ class ActuatorModule(Module):
         ``initialize``; calibration calls it again whenever it changes the
         planned speed. The default does nothing, for motors without one.
         """
+
+    def shift_zero(self, name: str, cal: MotorCalibration, ticks: int) -> MotorCalibration:
+        """``cal`` with every reading of actuator ``name`` moved by ``ticks``.
+
+        A continuous joint keeps its zero in ``homing_offset``, a hard-stop joint
+        in its window, which moves as a whole. A module that derives the window
+        itself on every save keeps the zero elsewhere and overrides this.
+        """
+        if self.actuators[name].is_continuous:
+            return replace(cal, homing_offset=cal.homing_offset + ticks)
+        return replace(cal, range_min=cal.range_min + ticks, range_max=cal.range_max + ticks)
 
     def __init__(
         self,

@@ -8,7 +8,9 @@ an ordinary :class:`~solarian.core.bus_server.BusClient` proxy -- exactly like
 several modules sharing one physical serial port.
 
 Simulated servos are position-controlled: a module ``write`` sets the MuJoCo
-actuator ``ctrl`` target and a ``read`` returns the present joint position. The
+actuator ``ctrl`` target and a ``read`` returns the present joint position. A
+joint driven by a ``<velocity>`` actuator (a wheel) takes speed writes instead,
+in rad/s, the unit a speed ``read`` already reports. The
 physics loop advances autonomously, just like real servos running their own
 control loop, which is what keeps sim and real transparent.
 """
@@ -142,6 +144,7 @@ class MujocoWorldServer(Process):
         # Cached fisheye remaps keyed like the renderers: {(camera, h, w): (map1, map2)}.
         self._distort_maps: dict = {}
         self._distort_warned: set = set()
+        self._control_warned: set = set()
         self._virtual: dict[str, float] = {}
         self._render_failed = False
         self._overview_failed = False
@@ -170,6 +173,7 @@ class MujocoWorldServer(Process):
                 actuator = spec.get("actuator")
                 spec["joint_id"] = self._name2id(mujoco.mjtObj.mjOBJ_JOINT, joint)
                 spec["actuator_id"] = self._name2id(mujoco.mjtObj.mjOBJ_ACTUATOR, actuator)
+                spec["velocity_actuator"] = self._is_velocity_actuator(spec["actuator_id"])
                 if spec["joint_id"] is not None:
                     spec["qposadr"] = int(self.model.jnt_qposadr[spec["joint_id"]])
                     spec["dofadr"] = int(self.model.jnt_dofadr[spec["joint_id"]])
@@ -243,6 +247,29 @@ class MujocoWorldServer(Process):
         )
         return range_lo, range_hi
 
+    def _is_velocity_actuator(self, actuator_id: int | None) -> bool:
+        """True for a ``<velocity>`` actuator, whose ``ctrl`` is a joint speed.
+
+        MuJoCo compiles one to an affine bias with no position term
+        (``biasprm = [0, 0, -kv]``); a ``<position>`` actuator has ``-kp`` there.
+        """
+        import mujoco
+
+        if actuator_id is None:
+            return False
+        bias = self.model.actuator_biasprm[actuator_id]
+        return (
+            int(self.model.actuator_biastype[actuator_id]) == int(mujoco.mjtBias.mjBIAS_AFFINE)
+            and float(bias[1]) == 0.0
+            and float(bias[2]) != 0.0
+        )
+
+    def _warn_control_once(self, name: str, message: str) -> None:
+        if name in self._control_warned:
+            return
+        self._control_warned.add(name)
+        logger.warning("%s: %s", name, message)
+
     def _name2id(self, objtype, name):
         import mujoco
 
@@ -312,7 +339,7 @@ class MujocoWorldServer(Process):
         return out
 
     def write(self, module: str, values: Dict[str, Any], normalize: bool = True, snap: bool = False):
-        from solarian.core.data import PosData
+        from solarian.core.data import PosData, SpeedData
         import mujoco
 
         snapped = False
@@ -322,8 +349,21 @@ class MujocoWorldServer(Process):
                 spec = self._component_specs.get(full)
                 if spec is None or spec["kind"] != "joint":
                     continue
+                if isinstance(data, SpeedData):
+                    if spec.get("velocity_actuator"):
+                        self.data.ctrl[spec["actuator_id"]] = float(data.value)
+                    else:
+                        self._warn_control_once(
+                            full, "speed write ignored: its actuator is not a <velocity> actuator."
+                        )
+                    continue
                 if not isinstance(data, PosData):
-                    # Only position control is supported for simulated servos.
+                    continue
+                if spec.get("velocity_actuator"):
+                    # A position target read as a speed would spin the joint.
+                    self._warn_control_once(
+                        full, "position write ignored: its actuator is a <velocity> actuator."
+                    )
                     continue
                 value = data.value
                 if spec.get("actuator_id") is None:

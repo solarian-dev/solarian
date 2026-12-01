@@ -202,6 +202,9 @@ class Module(ABC):
         self.verbose = True
         self.is_connected = False
         self.calibration = None
+        #: Whether this run's initialize() already wrote the actuators'
+        #: motor_params; see :meth:`initialize_hardware`.
+        self.motor_params_applied = False
 
         self.launch_timeout = self.cfg.launch_timeout
         self.frequency = self.cfg.frequency
@@ -569,7 +572,27 @@ class Module(ABC):
     def initialize(self):
         pass
 
-        
+    def initialize_hardware(self) -> None:
+        """Run :meth:`initialize`, then write each actuator's ``motor_params``.
+
+        A module whose motors take those writes only at one point of its
+        bring-up (torque off, after a mode switch) calls
+        :meth:`apply_motor_params` there; they are not written again here.
+        """
+        self.motor_params_applied = False
+        self.initialize()
+        if not self.motor_params_applied:
+            self.apply_motor_params()
+
+    def apply_motor_params(self) -> None:
+        """Write each actuator's ``motor_params`` from its yaml entry."""
+        for name, actuator in self.actuators.items():
+            params = actuator.cfg.motor_params
+            if params:
+                self.configure_components(dict(params), component_names=[name])
+                logger.info("Module '%s' %s: motor params %s", self.name, name, params)
+        self.motor_params_applied = True
+
     def setup(self):
 
         # List all available components that need setup
@@ -980,7 +1003,7 @@ class Module(ABC):
             logger.info(f"Module {self.name} process disconnected")
             self.connect(calibration)
             logger.info(f"Module {self.name} process connected")
-            self.initialize()
+            self.initialize_hardware()
 
         # Only a robot-side module gets one; a controller-side module shares the
         # host process's offset.

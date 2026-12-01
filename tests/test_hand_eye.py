@@ -2038,6 +2038,11 @@ class _ZeroArm:
         lo, hi = self.limits[name]
         return (rad - lo) / (hi - lo) * 200.0 - 100.0
 
+    def shift_zero(self, name, cal, ticks):
+        from solarian.core.actuator_module import ActuatorModule
+
+        return ActuatorModule.shift_zero(self, name, cal, ticks)
+
     def _save_calibration(self, calibration):
         self.saved = calibration
 
