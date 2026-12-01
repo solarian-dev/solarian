@@ -21,9 +21,10 @@ class RecordCommand(BaseCommand):
     The same teleop loop as `run-controller`, cut into episodes: reset the scene,
     record for episode_time_s, seal, repeat. The robot writes the high-fidelity
     dataset — one mp4 per camera at archive resolution plus one parquet of every
-    signal at its native rate — under recordings/robot, as `conf/robot.yaml`'s
-    `recording:` block says. The controller writes what reached it, in the same
-    layout, under recordings/controller. `conf/controller.yaml`'s `recording:`
+    signal at its native rate — under recordings/robot/<robot>, as
+    `conf/robot.yaml`'s `recording:` block says. The controller writes what
+    reached it, in the same layout and under the same session name, under
+    recordings/controller/<robot>. `conf/controller.yaml`'s `recording:`
     block picks which sides record; `conf/commands/record.yaml` decides only the
     shape of the session.
 

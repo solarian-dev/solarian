@@ -19,7 +19,7 @@ solarian record num_episodes=50 episode_time_s=20
 
 - Config: `conf/commands/record.yaml`. It extends `controller.yaml` (`defaults: [/controller@_global_, _self_]`, keep `_self_` last), so `recording.robot` and `recording.controller` there choose which side records.
 - While recording, `r` ends an episode early and delete re-records it.
-- Sessions land in `recordings/robot/<NNNN>_<hash>_<name>/` (and `recordings/controller/...`): `session.json`, `manifest.jsonl`, `episodes/NNNNNN/{episode.parquet, video/<module>.<field>.mp4, ...}`.
+- Sessions land in `recordings/robot/<robot>/<NNNN>_<YYYY-MM-DD_HH_mm_ss>[_<name>]/` (and `recordings/controller/<robot>/...`, same name): `session.json`, `manifest.jsonl`, `episodes/NNNNNN/{episode.parquet, video/<module>.<field>.mp4, ...}`. `<robot>` is `<RobotClass>_<hostname>_<id>`, or `<RobotClass>_<robot_id>` when `conf/robot.yaml` sets `robot_id`.
 
 ## 2. Curate
 
@@ -28,7 +28,7 @@ Drop, split or enrich episodes with dataset ops; see the `add-dataset-op` skill 
 ## 3. Export (when the trainer wants another format)
 
 ```bash
-solarian export-dataset recordings/robot/<session>        # LeRobot v2.1, into <session>/export/lerobot
+solarian export-dataset recordings/robot/<robot>/<session>   # LeRobot v2.1, into <session>/export/lerobot
 ```
 
 ## 4. Train

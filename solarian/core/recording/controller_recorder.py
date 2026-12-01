@@ -53,18 +53,23 @@ class ControllerRecorder:
         cfg,
         fps: float,
         task: str | None,
-        session: str,
+        session: str | None,
         shm_manager: SharedMemoryManager,
         overlays: Mapping[tuple[str, str], Sequence[str]] | None = None,
+        robot_id: str | None = None,
+        host: str | None = None,
     ):
         """
         Args:
+            root: The robot's folder under the controller's recordings root.
             cfg: An :class:`~solarian.core.configs.ArchiveConfig` — encoder
                 settings and the session size budget.
             fps: Grid the video is encoded onto.
-            session: Name episodes are filed under until a caller names one.
+            session: Name episodes are filed under until a caller names one;
+                ``None`` for an unnamed session.
             overlays: ``(module, image field)`` to the box, point and mask
                 fields drawn over it, logged with each frame they mark.
+            robot_id, host: The robot's, as it reported them.
         """
         self._root = Path(root)
         self._cfg = cfg
@@ -73,6 +78,8 @@ class ControllerRecorder:
         self._session_name = session
         self._shm_manager = shm_manager
         self._overlays = dict(overlays or {})
+        self._robot_id = robot_id
+        self._host = host
         self.schema = build_schema()
 
         #: Built at the first episode, once frames have shown what size the
@@ -118,6 +125,7 @@ class ControllerRecorder:
         skill: str | None = None,
         dir_name: str | None = None,
         index: int | None = None,
+        min_index: int | None = None,
     ) -> int:
         """Open an episode; returns its index, or ``-1``.
 
@@ -125,8 +133,11 @@ class ControllerRecorder:
             latest: The newest observation per module, which sizes each
                 camera's encoder on the first episode.
             session: Name to file it under. ``None`` keeps the current one.
-            dir_name, index: The robot's session directory and episode index,
-                adopted verbatim so the two recordings line up.
+            dir_name: The session directory the controller chose for both
+                sides, or the robot's when it chose one itself.
+            index: The robot's episode index, so the two recordings line up.
+            min_index: The robot's next free index in this session, when only
+                the controller records this take.
         """
         if session is not None:
             self._session_name = session
@@ -134,7 +145,9 @@ class ControllerRecorder:
             self._session = self._build(latest)
         self._session.open_session(self._session_name, dir_name=dir_name)
         task = task if task is not None else self._task
-        index = self._session.start_episode(task=task, skill=skill, index=index)
+        index = self._session.start_episode(
+            task=task, skill=skill, index=index, min_index=min_index
+        )
         if index >= 0:
             self.log = EpisodeLog(self._session.paths.episode_dir(index) / LOGS_DIR)
             self.log.event("episode_started", episode=index, task=task)
@@ -276,4 +289,6 @@ class ControllerRecorder:
             ),
             schema=self.schema,
             source="controller",
+            robot_id=self._robot_id,
+            host=self._host,
         )

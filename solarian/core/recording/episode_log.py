@@ -5,7 +5,7 @@ the robot writes into it: the controller its skill and service calls, tagged
 ``by`` the agent or the operator; the agentic controller what it was asked, saw,
 said and did; the recorder each camera's tracker overlays::
 
-    <project>/recordings/controller/<session>/episodes/<episode>/logs/
+    <project>/recordings/controller/<robot>/<session>/episodes/<episode>/logs/
     ├── events.jsonl            every event, on the synced clock
     ├── turns/<k>.json          each planner call: the messages it added, and the reply
     ├── images/                 every image the planner or the monitor was shown

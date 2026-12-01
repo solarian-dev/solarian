@@ -53,13 +53,13 @@ Optional: `setup(params, ctx)` (load models once), `resources = Resources(gpu=Tr
 
 ```bash
 solarian dataset ops                                          # it is listed, or its import error is
-solarian dataset run drop-short-episodes recordings/robot/<session> --param min_frames=50
+solarian dataset run drop-short-episodes recordings/robot/<robot>/<session> --param min_frames=50
 ```
 
 `--param key=value` values are YAML and keys can be dotted; `--params-json` takes JSON or `@file`. `run` works on raw sessions. For versioned, reviewable edits, make a computed dataset and apply ops to it:
 
 ```bash
-solarian dataset new recordings/robot/<session> datasets/pick
+solarian dataset new recordings/robot/<robot>/<session> datasets/pick
 solarian dataset apply datasets/pick drop-short-episodes --param min_frames=50
 solarian dataset log datasets/pick
 ```

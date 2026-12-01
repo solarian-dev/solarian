@@ -9,6 +9,7 @@ from abc import ABC
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from concurrent.futures import Future
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from multiprocessing.managers import SharedMemoryManager
 
@@ -1287,6 +1288,12 @@ class Controller(EventHost, ABC):
             "request": 0,
             "session": None,
         }
+        #: The run's session: the name the operator gave it, if any, and the
+        #: directory both sides file it under. Chosen at the run's first
+        #: episode; ``None`` until then, and for a robot too old to report
+        #: its folder, which then names the directory itself.
+        self._session_name: str | None = None
+        self._session_dir: str | None = None
 
         #: The GUI's two switches: which sides record the next episode.
         cfg = self.cfg.recording
@@ -1395,9 +1402,24 @@ class Controller(EventHost, ABC):
         self.episode_over.clear()
         targets = dict(self.recording_targets)
         self._episode_targets = targets
-        start = {"task": task if task is not None else self.cfg.task, "session": session}
+        if session is not None and session != self._session_name:
+            self._session_name = session
+            self._session_dir = None
+        if self._session_dir is None:
+            self._session_dir = self._next_session_dir()
+        start = {
+            "task": task if task is not None else self.cfg.task,
+            "session": self._session_name,
+            "dir_name": self._session_dir,
+        }
         if targets["robot"]:
-            self._request_recording(ActionType.RECORD_START, start)
+            recorder = self.controller_recorder
+            min_episode = (
+                recorder.episode_index
+                if recorder is not None and recorder.session_dir_name == self._session_dir
+                else None
+            )
+            self._request_recording(ActionType.RECORD_START, {**start, "min_episode": min_episode})
         if not targets["controller"]:
             return
         if targets["robot"]:
@@ -1432,6 +1454,32 @@ class Controller(EventHost, ABC):
         self.events["rerecord_episode"] = True
         self.episode_over.set()
 
+    def _robot_recordings_root(self) -> Path:
+        """The robot's folder under the controller's recordings root.
+
+        ``robot_dir`` is read with ``.get``: a robot that predates per-robot
+        folders never sends it, and its sessions stay at the top level.
+        """
+        root = project_path(self.cfg.recording.root)
+        robot_dir = self.robot_recording.get("robot_dir")
+        return root / robot_dir if robot_dir else root
+
+    def _next_session_dir(self) -> str | None:
+        """A directory name past every session number either side has used.
+
+        ``None`` while the robot has not said which folder is its own: the
+        controller cannot know which sequence to continue.
+        """
+        if not self.robot_recording.get("robot_dir"):
+            return None
+        from solarian.core.recording.session import SessionPaths, format_session_dir
+
+        number = SessionPaths.next_session_number(self._robot_recordings_root())
+        robot_next = self.robot_recording.get("next_session")
+        if robot_next is not None:
+            number = max(number, int(robot_next))
+        return format_session_dir(number, time.time(), self._session_name)
+
     def _start_controller_episode(
         self,
         task: str | None,
@@ -1448,14 +1496,22 @@ class Controller(EventHost, ABC):
                 self._build_display_schema()
             cfg = self.cfg.recording
             self.controller_recorder = ControllerRecorder(
-                root=project_path(cfg.root),
+                root=self._robot_recordings_root(),
                 cfg=cfg,
                 fps=cfg.fps if cfg.fps is not None else self.cfg.fps,
                 task=self.cfg.task,
-                session=type(self).__name__,
+                session=session,
                 shm_manager=self.shm_manager,
                 overlays=self._overlay_field_map,
+                robot_id=self.robot_recording.get("robot_id"),
+                host=self.robot_recording.get("host"),
             )
+        robot = self.robot_recording
+        min_index = (
+            int(robot["episode"])
+            if index is None and dir_name is not None and robot["session"] == dir_name
+            else None
+        )
         self._on_controller_recorder(
             lambda recorder: recorder.start(
                 self.last_observation,
@@ -1463,6 +1519,7 @@ class Controller(EventHost, ABC):
                 task=task,
                 dir_name=dir_name,
                 index=index,
+                min_index=min_index,
             )
         )
 
@@ -1472,7 +1529,7 @@ class Controller(EventHost, ABC):
         The robot echoes a request it has acted on, but sealing the previous
         take can hold the new one back, so an echo alone is not an open
         episode. A robot that cannot record, or never opens one in time,
-        leaves the controller recording on its own numbering.
+        leaves the controller recording this take alone.
         """
         pending = self._pending_controller_start
         if pending is None:
@@ -1483,17 +1540,14 @@ class Controller(EventHost, ABC):
         if acknowledged and robot["active"]:
             self._pending_controller_start = None
             self._start_controller_episode(
-                **start, dir_name=robot["session"], index=int(robot["episode"])
+                **{**start, "dir_name": robot["session"], "index": int(robot["episode"])}
             )
             return
         disabled = acknowledged and not robot["enabled"]
         if not disabled and time.monotonic() < deadline:
             return
         self._pending_controller_start = None
-        logger.warning(
-            "The robot did not open an episode; the controller records this "
-            "one in a session of its own"
-        )
+        logger.warning("The robot did not open an episode; the controller records this one alone")
         self._start_controller_episode(**start)
 
     def _on_controller_recorder(self, command: "Callable[[ControllerRecorder], Any]") -> None:

@@ -42,6 +42,7 @@ Read the one that matches the task; they live in `.cursor/skills/`:
 - `write-docs/SKILL.md`: writing or editing a page under `docs/`.
 - `write-agent-skills/SKILL.md`: writing or editing the skills and `AGENTS.md` under `solarian/templates/agent/`, the bootstrap skill, or a plugin's `agent/` folder.
 - `release-to-pypi/SKILL.md`: releasing core or a plugin.
+- `publish-hardware/SKILL.md`: adding a device to the hardware directory on solarian.dev.
 
 ## Code style
 

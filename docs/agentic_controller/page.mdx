@@ -246,7 +246,7 @@ Install the model clients with `pip install 'solarian[agent]'`.
 
 ## Episode logs
 
-Every episode the controller records has a log, in `recordings/controller/<session>/episodes/<episode>/logs/`, holding what the operator and the agent did during it:
+Every episode the controller records has a log, in `recordings/controller/<robot>/<session>/episodes/<episode>/logs/`, holding what the operator and the agent did during it:
 
 - `events.jsonl`: one JSON object per line, each with `t` (the synced clock, ISO 8601) and `kind`.
 - `images/`: the images the events and turns name.
@@ -262,7 +262,7 @@ An agent run adds:
 - Every action, monitor answer, plan change, step the harness started and operator takeover. `action_started` says how long the tracker seed and the start took, and with `max_target_area` the share of the image the mask covered, as `target_area`. `target_rejected` is a call refused for its mask.
 - `run_ended`: status, summary and usage.
 
-The run id is the episode it started in, `<session>/<episode>`, for example `0003_7f3a9c_cup_stacking/000002`. A run that goes on after its episode closes, for example after you take over, seal the episode and press the record key, carries on in the next episode's log. Its first write there is a `run_continued` event, with the run's config, its status and plan so far, and the episode it `continues_from`. The next planner turn holds only the messages since the previous one, and every image the new log's events and turns name is saved in it. Between episodes, writes go on in the last episode's log, and a run that started with nothing recording logs from the first episode the controller opens. A run only the robot records, or that nothing records, keeps no log.
+The run id is the episode it started in, `<session>/<episode>`, for example `0003_2026-12-01_15_03_42_cup_stacking/000002`. A run that goes on after its episode closes, for example after you take over, seal the episode and press the record key, carries on in the next episode's log. Its first write there is a `run_continued` event, with the run's config, its status and plan so far, and the episode it `continues_from`. The next planner turn holds only the messages since the previous one, and every image the new log's events and turns name is saved in it. Between episodes, writes go on in the last episode's log, and a run that started with nothing recording logs from the first episode the controller opens. A run only the robot records, or that nothing records, keeps no log.
 
 Overlays are logged for the fields the controller draws on each camera, one line per new frame that has any: `{"ts": capture time, "size": [h, w], <field>: {"mask": base64 PNG} | {"point": [x, y, visibility %]} | {"box": [x0, y0, x1, y1]}}`, in the pixels of the frame as it arrived.
 
@@ -271,7 +271,7 @@ arm1's `scripts/episode_viewer.py` plays an episode's video with its events besi
 When the robot recorded the same episodes, its session has the same directory name, so after transferring it off the robot you can copy the logs in beside the robot's episodes:
 
 ```bash
-solarian dataset attach-logs recordings/robot/0003_7f3a9c_cup_stacking
+solarian dataset attach-logs recordings/robot/Arm1Robot_raspberrypi1_a3b4c5/0003_2026-12-01_15_03_42_cup_stacking
 ```
 
 ## See also

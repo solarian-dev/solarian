@@ -2,7 +2,7 @@
 
 ::
 
-    recordings/<side>/<number>_<hash>_<name>/
+    recordings/<side>/<RobotClass>_<host>_<robot id>/<number>_<YYYY-MM-DD_HH_mm_ss>[_<name>]/
     ├── session.json      written once at session start, then immutable
     ├── manifest.jsonl    appended once per sealed episode
     └── episodes/000000/
@@ -19,9 +19,12 @@ without opening a parquet file. ``manifest.jsonl`` is the durability ledger:
 append-only, so a hard kill costs you a torn last line instead of the whole
 record of what has been uploaded.
 
-A session directory is named ``<number>_<hash>_<name>``: the number orders
-sessions within one recordings root, and the hash keeps two roots that reached
-the same number apart once their sessions meet, on upload for one.
+A session directory is named ``<number>_<date>_<time>``, plus the session's
+name when the operator gave one. Both sides of the link file one robot's
+sessions under the same per-robot folder, and the controller picks the number
+past the highest either side holds, so the robot's copy and the controller's
+share a name and a missing number means that side was not recording. Older
+directories, ``<number>_<hash>_<name>``, are still read and still counted.
 """
 
 from __future__ import annotations
@@ -29,7 +32,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -44,8 +46,12 @@ TABLE_FILE = "episode.parquet"
 EPISODES_DIR = "episodes"
 VIDEO_DIR = "video"
 
-#: ``0042_7f3a9c_cup_stacking`` -> number, hash, name.
-_SESSION_DIR = re.compile(r"^(\d+)_([0-9a-f]{6})_(.+)$")
+#: ``0042_2026-12-01_15_03_42_cup_stacking`` -> number, stamp, name.
+_SESSION_DIR = re.compile(r"^(\d+)_(\d{4}-\d{2}-\d{2}_\d{2}_\d{2}_\d{2})(?:_(.+))?$")
+#: ``0042_7f3a9c_cup_stacking`` -> number, hash, name. Sessions recorded before
+#: the date replaced the hash.
+_LEGACY_SESSION_DIR = re.compile(r"^(\d+)_([0-9a-f]{6})_(.+)$")
+_STAMP_FORMAT = "%Y-%m-%d_%H_%M_%S"
 
 
 def session_name(name: str) -> str:
@@ -53,9 +59,22 @@ def session_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "session"
 
 
-def parse_session_dir(dir_name: str) -> tuple[int, str, str] | None:
-    """``(number, hash, name)`` of a session directory, or ``None`` for an older one."""
-    match = _SESSION_DIR.match(dir_name)
+def format_session_dir(number: int, created_at: float, name: str | None = None) -> str:
+    """``0042_2026-12-01_15_03_42``, with ``_<name>`` when there is a name.
+
+    Local time, because a person reads it to find the session they recorded.
+    """
+    stamp = time.strftime(_STAMP_FORMAT, time.localtime(created_at))
+    suffix = f"_{session_name(name)}" if name else ""
+    return f"{number:04d}_{stamp}{suffix}"
+
+
+def parse_session_dir(dir_name: str) -> tuple[int, str, str | None] | None:
+    """``(number, stamp, name)`` of a session directory, or ``None`` for an unnumbered one.
+
+    For an older ``<number>_<hash>_<name>`` directory the second item is the hash.
+    """
+    match = _SESSION_DIR.match(dir_name) or _LEGACY_SESSION_DIR.match(dir_name)
     if match is None:
         return None
     return int(match.group(1)), match.group(2), match.group(3)
@@ -72,18 +91,17 @@ class SessionPaths:
         return paths
 
     @staticmethod
-    def allocate(root: str | os.PathLike, name: str) -> SessionPaths:
-        """A fresh ``<number>_<hash>_<name>`` directory under *root*.
+    def allocate(root: str | os.PathLike, name: str | None = None) -> SessionPaths:
+        """A fresh numbered directory under *root*; see :func:`format_session_dir`.
 
         The directory is the claim: created exclusively, so two recorders
         sharing a root that pick the same number both see it and one moves on.
         """
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
-        name = session_name(name)
         while True:
             number = SessionPaths.next_session_number(root)
-            candidate = root / f"{number:04d}_{secrets.token_hex(3)}_{name}"
+            candidate = root / format_session_dir(number, time.time(), name)
             try:
                 candidate.mkdir()
             except FileExistsError:
@@ -165,12 +183,18 @@ class SessionMeta:
     task: str | None = None
     #: Which side recorded: ``robot`` or ``controller``.
     source: str = "robot"
-    #: ``<number>_<hash>``; with ``number`` and ``name``, what the directory
-    #: name encodes, so no reader has to parse it. ``None`` for a directory
-    #: adopted under a name that does not follow the scheme.
+    #: ``<number>_<date>_<time>``; with ``number`` and ``name``, what the
+    #: directory name encodes, so no reader has to parse it. ``None`` for a
+    #: directory adopted under a name that does not follow the scheme.
     id: str | None = None
     number: int | None = None
+    #: The operator's name for the session; ``None`` for an unnamed one.
     name: str | None = None
+    #: Which robot instance, and which computer it ran on; see
+    #: :class:`~solarian.core.recording.identity.RobotIdentity`. ``None`` from
+    #: a controller whose robot predates them.
+    robot_id: str | None = None
+    host: str | None = None
     created_at: float = field(default_factory=time.time)
 
     def write(self, paths: SessionPaths) -> None:
@@ -181,6 +205,8 @@ class SessionMeta:
             "number": self.number,
             "name": self.name,
             "source": self.source,
+            "robot_id": self.robot_id,
+            "host": self.host,
             "robot": self.robot,
             "task": self.task,
             "created_at": self.created_at,

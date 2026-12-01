@@ -4,6 +4,7 @@ import threading
 import os
 import sys
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 from multiprocessing.managers import SharedMemoryManager
 
@@ -258,6 +259,11 @@ class Robot(EventHost, ABC):
         #: Built by :meth:`_open_recorder` just before the modules fork.
         #: ``None`` when recording is disabled.
         self.recorder = None
+        #: Which robot instance this is, a
+        #: :class:`~solarian.core.recording.identity.RobotIdentity` resolved at
+        #: :meth:`start`: the calibration commands build a robot that never
+        #: records or reports to a controller.
+        self.identity = None
         #: The episode currently being sealed, if any. Sealing is slow and
         #: runs off the control loop; see :meth:`_seal_off_the_control_loop`.
         self._seal_thread: threading.Thread | None = None
@@ -291,7 +297,7 @@ class Robot(EventHost, ABC):
         self._last_obs_count: dict[str, int] = {}
         #: Recording tuple last successfully sent. ``None`` until the first
         #: message, so the controller hears the initial state.
-        self._last_recording_sent: tuple[bool, bool, int, int] | None = None
+        self._last_recording_sent: tuple | None = None
         #: Skill-status records included in the last successful send.
         self._skill_status_sent = 0
         #: Last time a camera image was put on the wire. Monotonic.
@@ -625,7 +631,8 @@ class Robot(EventHost, ABC):
         # the robot received it; this is. Sent even with recording disabled,
         # because "the robot heard you and is not recording" is the answer a
         # controller retrying a boundary needs.
-        enabled, active, episode, request, session = self._recording_snapshot()
+        sent_recording = self._recording_snapshot()
+        enabled, active, episode, request, session, next_session = sent_recording
         msg.data["recording"] = {
             "enabled": enabled,
             "active": active,
@@ -634,8 +641,13 @@ class Robot(EventHost, ABC):
             # The session directory's name, so a controller logging beside the
             # recording files its notes under the same episode.
             "session": session,
+            # The lowest session number this robot has not used, which the
+            # controller's choice of the next one has to clear.
+            "next_session": next_session,
+            # The per-robot folder, so the controller files its own copy beside
+            # this robot's sessions rather than another robot's.
+            **(self.identity.to_status() if self.identity is not None else {}),
         }
-        sent_recording = (enabled, active, episode, request, session)
         # Every message rather than once: a controller that connects or
         # reconnects later learns at once which of its modules are not here.
         msg.data["disabled_modules"] = sorted(self.disabled_modules)
@@ -760,7 +772,7 @@ class Robot(EventHost, ABC):
                 logger.exception(f"Observation sender error: {e}")
             time.sleep(0.005)
 
-    def _recording_snapshot(self) -> tuple[bool, bool, int, int, str | None]:
+    def _recording_snapshot(self) -> tuple[bool, bool, int, int, str | None, int | None]:
         recorder = self.recorder
         return (
             recorder is not None,
@@ -768,6 +780,7 @@ class Robot(EventHost, ABC):
             recorder.episode_count if recorder else 0,
             self._record_request,
             recorder.session_dir_name if recorder else None,
+            recorder.next_session if recorder else None,
         )
 
     def _skill_failure_reason(self, record) -> str:
@@ -1235,10 +1248,12 @@ class Robot(EventHost, ABC):
             )
 
         self.recorder = SessionRecorder(
-            root=project_path(cfg.root),
+            root=project_path(cfg.root) / self.identity.dir_name,
             # Until a controller names one. `solarian record name=...` does;
             # an ordinary teleop session has no name to give.
-            session=self.__class__.__name__,
+            session=None,
+            robot_id=self.identity.robot_id,
+            host=self.identity.host,
             fps=fps,
             writers=writers,
             robot=build_structure(self),
@@ -1330,10 +1345,20 @@ class Robot(EventHost, ABC):
         # operator presses r again.
         self._await_seal()
         session = action.data.get("session")
-        if session:
+        dir_name = action.data.get("dir_name")
+        # Off the wire, and joined onto a path: a separator would file the
+        # session outside this robot's folder.
+        if dir_name and (Path(dir_name).name != dir_name or dir_name.startswith(".")):
+            logger.warning("Ignoring session directory %r from the controller", dir_name)
+            dir_name = None
+        if dir_name:
+            self.recorder.open_session(session, dir_name=dir_name)
+        elif session:
             self.recorder.open_session(session)
         self.recorder.start_episode(
-            task=action.data.get("task"), skill=action.data.get("skill")
+            task=action.data.get("task"),
+            skill=action.data.get("skill"),
+            min_index=action.data.get("min_episode"),
         )
         self._reserve_encoder_core()
         return True
@@ -1437,6 +1462,12 @@ class Robot(EventHost, ABC):
                 # talk to the server instead of opening the port themselves.
                 self._start_shared_bus_servers()
 
+            from solarian.core.recording.identity import RobotIdentity
+
+            self.identity = RobotIdentity.resolve(
+                type(self).__name__, getattr(self.cfg, "robot_id", None)
+            )
+            logger.info("Robot instance %s", self.identity.dir_name)
             self._open_recorder()
 
             # Launched together and only then awaited: each worker spends

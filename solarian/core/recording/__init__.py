@@ -14,6 +14,7 @@ what arrived there instead.
 
 from solarian.core.recording.controller_recorder import ControllerRecorder
 from solarian.core.recording.export import ExportStats, export_lerobot
+from solarian.core.recording.identity import RobotIdentity
 from solarian.core.recording.recorder import SessionRecorder
 from solarian.core.recording.schema import CameraKey, RecordingSchema, build_schema
 from solarian.core.recording.session import (
@@ -36,6 +37,7 @@ __all__ = [
     "EpisodeMeta",
     "ExportStats",
     "RecordingSchema",
+    "RobotIdentity",
     "SessionMeta",
     "SessionPaths",
     "SessionRecorder",

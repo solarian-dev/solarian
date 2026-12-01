@@ -488,6 +488,12 @@ class RobotConfig(BaseModel):
     #: and processors hosted off the robot. Robot-side skills read every
     #: capture from shared memory regardless.
     preview_image_hz: float = 30.0
+    #: Name of this robot instance, e.g. ``left_station``. Sessions are filed
+    #: under ``<RobotClass>_<robot_id>``; unset, the id is derived from the
+    #: computer and the folder is ``<RobotClass>_<hostname>_<id>``. When one
+    #: project runs on several robots, interpolate it from the deployment
+    #: (``robot_id: ${deployment.robot_id}``).
+    robot_id: str | None = None
     #: How the robot records episodes; see ``RecordingConfig``.
     recording: RecordingConfig = RecordingConfig()
     #: Run in MuJoCo instead of on hardware; set by ``run-robot --sim``. Older

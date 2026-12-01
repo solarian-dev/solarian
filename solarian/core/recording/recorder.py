@@ -80,7 +80,7 @@ class SessionRecorder:
         self,
         *,
         root: Path,
-        session: str,
+        session: str | None,
         fps: float,
         writers: dict[str, VideoWriter],
         robot: dict | None,
@@ -90,7 +90,14 @@ class SessionRecorder:
         max_session_bytes: int | None = None,
         schema: RecordingSchema | None = None,
         source: str = "robot",
+        robot_id: str | None = None,
+        host: str | None = None,
     ):
+        """
+        Args:
+            session: The operator's name for the session, appended to its
+                directory name; ``None`` for an unnamed one.
+        """
         self.fps = float(fps)
         self.writers = writers
         self.schema = schema if schema is not None else build_schema()
@@ -102,6 +109,8 @@ class SessionRecorder:
         self._cameras = cameras
         self._video_options = video_options
         self._source = source
+        self._robot_id = robot_id
+        self._host = host
 
         self._lock = threading.Lock()
         self._recording = False
@@ -147,14 +156,16 @@ class SessionRecorder:
         self._stats: dict[str, dict] = {}
         self._module_updates: dict[str, int] = {}
 
-        self._session = ""
+        self._session: str | None = session
         self._dir_name: str | None = None
         #: ``None`` until the session's first episode reserves its directory.
         self.paths: SessionPaths | None = None
         self._episode_index = 0
         self._session_bytes = 0
         self._over_budget = False
-        self.open_session(session)
+        #: One past the highest session number under the root, kept current
+        #: as sessions open, so reporting it never scans the disk.
+        self.next_session = SessionPaths.next_session_number(self._root)
 
     # -- session -------------------------------------------------------------
 
@@ -163,7 +174,7 @@ class SessionRecorder:
         """The session's directory name; ``None`` until its first episode."""
         return self.paths.root.name if self.paths is not None else None
 
-    def open_session(self, session: str, *, dir_name: str | None = None) -> None:
+    def open_session(self, session: str | None, *, dir_name: str | None = None) -> None:
         """File the next episode under *session*.
 
         A recording run is one session, and the run starts from the
@@ -173,7 +184,7 @@ class SessionRecorder:
 
         Nothing is written until an episode starts, so a robot that boots and
         never records leaves no directory and spends no session number. Each
-        session gets a fresh ``<number>_<hash>_<name>`` directory, so a rerun
+        session gets a fresh numbered directory, so a rerun
         never mixes its episodes in with a previous one's: the schema and the
         calibration in ``session.json`` describe the episodes beside them, and
         appending to a directory written by an older build would make that
@@ -181,11 +192,11 @@ class SessionRecorder:
 
         Args:
             dir_name: Use this directory verbatim instead of allocating one.
-                How the controller files its episodes under the session the
-                robot allocated, so the two line up.
+                How both sides file one session under the name the
+                controller chose, so the two line up.
         """
         if session == self._session and (
-            dir_name is None or dir_name == self.session_dir_name
+            dir_name is None or dir_name in (self._dir_name, self.session_dir_name)
         ):
             return
         if self._recording:
@@ -207,6 +218,8 @@ class SessionRecorder:
         self._episode_index = self.paths.next_episode_index()
 
         parsed = parse_session_dir(self.paths.root.name)
+        if parsed is not None:
+            self.next_session = max(self.next_session, parsed[0] + 1)
         SessionMeta(
             robot=self._robot,
             schema=self.schema,
@@ -217,7 +230,9 @@ class SessionRecorder:
             source=self._source,
             id=f"{parsed[0]:04d}_{parsed[1]}" if parsed else None,
             number=parsed[0] if parsed else None,
-            name=parsed[2] if parsed else self._session,
+            name=self._session,
+            robot_id=self._robot_id,
+            host=self._host,
         ).write(self.paths)
         logger.info("Recording to %s", self.paths.root)
 
@@ -235,13 +250,20 @@ class SessionRecorder:
     # -- episode lifecycle ---------------------------------------------------
 
     def start_episode(
-        self, task: str | None = None, skill: str | None = None, index: int | None = None
+        self,
+        task: str | None = None,
+        skill: str | None = None,
+        index: int | None = None,
+        min_index: int | None = None,
     ) -> int:
         """Open an episode and hand every encoder the same grid origin.
 
         Args:
             index: File the episode under this index rather than the next
                 free one, so the controller's episode carries the robot's.
+            min_index: The other side's next free index in this session. A
+                take only one side recorded leaves the other side's counter
+                behind, and the two must not reuse an index for different takes.
         """
         if self._recording:
             logger.warning("Episode %d is already recording", self._episode_index)
@@ -254,6 +276,8 @@ class SessionRecorder:
 
         if index is not None:
             self._episode_index = int(index)
+        elif min_index is not None:
+            self._episode_index = max(self._episode_index, int(min_index))
         index = self._episode_index
         (self.paths.episode_dir(index) / "video").mkdir(parents=True, exist_ok=True)
 

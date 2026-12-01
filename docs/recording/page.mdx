@@ -32,29 +32,33 @@ The controller's recording is the other end of the link. Its rows are the observ
 
 That is the dataset to look at when a policy behaves differently on the robot than in training: it is what the policy saw, holes and all. Beside each episode it keeps a `logs/` directory: every skill and tracker the operator or the [agentic controller](/docs/agentic_controller) started or stopped, what the trackers marked on each frame, and the agent's runs (see [Episode logs](/docs/agentic_controller#episode-logs)). With only the robot recording, none of it is kept.
 
-When both sides record, the controller waits for the robot to open its episode and then files its own under the robot's session directory name and episode index, so the two datasets line up file for file. If the robot cannot record, or does not answer within a few seconds, the controller records on its own numbering and says so.
+The controller names each session, and both sides file it under that name, so the two datasets line up file for file. When both sides record an episode, the controller waits for the robot to open it and takes the robot's episode index. If the robot cannot record, or does not answer within a few seconds, the controller records the take alone and says so.
 
 ## On disk
 
 ```text
 recordings/
-├── robot/0003_7f3a9c_cup_stacking/
-│   ├── session.json          written at the first episode, then immutable
-│   ├── manifest.jsonl        appended and fsynced once per sealed episode
-│   └── episodes/000000/
-│       ├── episode.json
-│       ├── episode.parquet
-│       └── video/<module>.<field>.mp4
-└── controller/0003_7f3a9c_cup_stacking/
-    ├── …                     the same files, from what reached the controller
-    └── episodes/000000/logs/    what the operator, the agent and the trackers did
+├── robot/Arm1Robot_raspberrypi1_a3b4c5/
+│   └── 0003_2026-12-01_15_03_42_cup_stacking/
+│       ├── session.json          written at the first episode, then immutable
+│       ├── manifest.jsonl        appended and fsynced once per sealed episode
+│       └── episodes/000000/
+│           ├── episode.json
+│           ├── episode.parquet
+│           └── video/<module>.<field>.mp4
+└── controller/Arm1Robot_raspberrypi1_a3b4c5/
+    └── 0003_2026-12-01_15_03_42_cup_stacking/
+        ├── …                     the same files, from what reached the controller
+        └── episodes/000000/logs/    what the operator, the agent and the trackers did
 ```
 
-A session directory is `<number>_<hash>_<name>`. The number counts up within a recordings root, so sessions sort in the order they were recorded and you can ask for "session 3". The hash tells apart two sessions that reached the same number on different machines once they meet, on upload for instance. The name is the one you gave the session. The directory is created when the session's first episode opens, so a robot that boots and never records leaves nothing behind and spends no number.
+Each side files its sessions under a folder per robot instance, `<RobotClass>_<hostname>_<id>`. The class names the code, not the machine, so two arms running the same project would otherwise share one folder and one sequence of numbers. The id is six hex characters derived from the computer the robot runs on: the CPU serial on a Raspberry Pi, `/etc/machine-id` on other Linux, the hardware UUID on a Mac. To name the robot yourself, set `robot_id` in `conf/robot.yaml`, and the folder becomes `<RobotClass>_<robot_id>`. When one project runs on several robots, interpolate it from the deployment, as the recordings root is.
+
+A session directory is `<number>_<YYYY-MM-DD_HH_mm_ss>`, followed by `_<name>` when you gave the session a name. The controller picks the number, one past the highest either side has used for this robot, and both sides use the directory name it picked. So a session's robot copy and controller copy have the same name, and a number missing on one side means that side was not recording that session. The time is the controller's local time when the session opened. The directory is created when the session's first episode opens, so a robot that boots and never records leaves nothing behind and spends no number. Sessions recorded by older versions, named `<number>_<hash>_<name>` at the top of the recordings root, stay where they are.
 
 <Properties>
   <Property name="session.json" type="written once">
-    What makes an episode directory self-describing: column dtypes and units, camera geometry, the optical remap and resize that export has to apply because the archive is stored raw, the Solarian version and the git sha. Also `source` (`robot` or `controller`), and the session's `id` (`<number>_<hash>`), `number` and `name`.
+    What makes an episode directory self-describing: column dtypes and units, camera geometry, the optical remap and resize that export has to apply because the archive is stored raw, the Solarian version and the git sha. Also `source` (`robot` or `controller`), the session's `id` (`<number>_<date>_<time>`), `number` and `name`, and the `robot_id` and `host` of the robot it was recorded on.
   </Property>
   <Property name="episode.parquet" type="one per episode">
     Every low-dimensional signal — observations, the actions the robot received, and one frame index per camera. Zstd-compressed, written in row groups as the episode runs, so a hard kill costs one row group rather than the episode.
@@ -162,7 +166,7 @@ tasks: []              # one episode per task, cycled
 
 The controller keeps teleoperating between episodes as much as during them, so you reset the scene by hand and nothing is torn down and rebuilt between takes. Pressing `delete` reuses the episode index, so a bad take leaves no gap in the dataset.
 
-`name` names the session directory; a number and a hash are put in front of it, so a rerun gets its own directory rather than mixing its episodes in with ones an older build wrote. `solarian record` refuses to start when both switches are off, and when the robot's switch is on but the robot has recording disabled, because finding out after fifty takes is too late.
+`name` ends the session directory's name; a number and the date and time are put in front of it, so a rerun gets its own directory rather than mixing its episodes in with ones an older build wrote. `solarian record` refuses to start when both switches are off, and when the robot's switch is on but the robot has recording disabled, because finding out after fifty takes is too late.
 
 <Note>
   An episode boundary is the one action that must not be dropped — a lost `RECORD_STOP` leaves the next take appended to this one. The controller therefore resends a boundary every tick until the robot echoes the request id back in its observation, and gives up loudly after three seconds rather than silently corrupting an episode.
@@ -173,10 +177,10 @@ The controller keeps teleoperating between episodes as much as during them, so y
 A session is not a training set, deliberately. Export is where the irreversible choices are finally made — a target rate, a policy resolution, a warped image — and because the session never changes, they are all cheap to redo.
 
 ```bash
-solarian export-dataset recordings/robot/0003_7f3a9c_cup_stacking
+solarian export-dataset recordings/robot/Arm1Robot_raspberrypi1_a3b4c5/0003_2026-12-01_15_03_42_cup_stacking
 ```
 
-A controller session exports the same way, from `recordings/controller/`.
+A controller session exports the same way, from `recordings/controller/<robot>/`.
 
 That writes a [LeRobot](https://github.com/huggingface/lerobot) v2.1 dataset, which is what `solarian train` reads:
 

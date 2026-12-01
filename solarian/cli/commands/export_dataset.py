@@ -35,7 +35,10 @@ class ExportDatasetCommand(BaseCommand):
         "[--no-remap] [--overwrite]"
     )
     options = {
-        "<session_dir>": "Session to read, e.g. recordings/robot/0003_7f3a9c_cup_stacking.",
+        "<session_dir>": (
+            "Session to read, e.g. "
+            "recordings/robot/Arm1Robot_raspberrypi1_a3b4c5/0003_2026-12-01_15_03_42_cups."
+        ),
         "<output_dir>": "Where to write. Defaults to <session_dir>/export/lerobot.",
         "--fps N": "Rate to resample onto. Defaults to the session's video grid.",
         "--episodes A,B,C": "Only these episode indices. Defaults to all sealed ones.",
@@ -43,9 +46,9 @@ class ExportDatasetCommand(BaseCommand):
         "--overwrite": "Replace the output directory if it exists.",
     }
     examples = (
-        "solarian export-dataset recordings/robot/0003_7f3a9c_cups",
-        "solarian export-dataset recordings/robot/0003_7f3a9c_cups out/cups --fps 30",
-        "solarian export-dataset recordings/controller/0003_7f3a9c_cups --no-remap",
+        "solarian export-dataset recordings/robot/<robot>/<session>",
+        "solarian export-dataset recordings/robot/<robot>/<session> out/cups --fps 30",
+        "solarian export-dataset recordings/controller/<robot>/<session> --no-remap",
     )
 
     def parse_args(self, argv: list[str]) -> list[str]:

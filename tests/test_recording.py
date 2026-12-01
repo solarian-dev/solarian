@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import threading
 import time
 from multiprocessing.managers import SharedMemoryManager
@@ -35,11 +36,14 @@ from solarian.core.camera_bus import ArchivesFrames, CameraBus
 from solarian.core.recording.controller_recorder import ControllerRecorder
 from solarian.core.recording.episode_log import EpisodeLog
 from solarian.core.recording.export import export_lerobot
+import solarian.core.recording.identity as identity
+from solarian.core.recording.identity import RobotIdentity
 from solarian.core.recording.recorder import SessionRecorder
 from solarian.core.recording.schema import build_schema
 from solarian.core.recording.session import (
     CameraMeta,
     SessionPaths,
+    format_session_dir,
     parse_session_dir,
     read_manifest,
 )
@@ -695,9 +699,10 @@ def test_session_metadata_is_written_when_the_first_episode_opens(recorder, tmp_
     assert document["fps"] == FPS
     assert "obs.arm.shoulder" in document["schema"]
     assert document["obs_fields"]["arm"] == ["shoulder", "shoulder_temp"]
-    number, digest, name = parse_session_dir(session.paths.root.name)
+    number, stamp, name = parse_session_dir(session.paths.root.name)
     assert (document["source"], document["number"], document["name"]) == ("robot", number, name)
-    assert document["id"] == f"{number:04d}_{digest}" and name == "testing"
+    assert document["id"] == f"{number:04d}_{stamp}" and name == "testing"
+    assert session.next_session == number + 1
 
 
 def test_a_dropped_episode_leaves_nothing_behind(recorder, schema_classes):
@@ -742,9 +747,8 @@ def test_naming_a_session_moves_later_episodes_into_its_own_directory(
     session.open_session("cup stacking!")
     _record_one_episode(session, sink, obs_cls, action_cls, clock, n_rows=5)
 
-    number, digest, name = parse_session_dir(session.paths.root.name)
+    number, _, name = parse_session_dir(session.paths.root.name)
     assert (number, name) == (first[0] + 1, "cup_stacking")
-    assert digest != first[1]
     assert session.episode_count == 1
     assert [e["episode"] for e in read_manifest(session.paths)] == [0]
 
@@ -770,8 +774,77 @@ def test_session_numbers_continue_past_the_highest_on_disk(tmp_path):
 
     paths = SessionPaths.allocate(tmp_path, "new")
 
-    number, digest, name = parse_session_dir(paths.root.name)
-    assert (number, name) == (8, "new") and len(digest) == 6
+    number, stamp, name = parse_session_dir(paths.root.name)
+    assert (number, name) == (8, "new")
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}_\d{2}_\d{2}", stamp)
+
+
+def test_a_session_directory_says_when_it_was_recorded():
+    """Number first so a listing sorts; the date so a person finds the take."""
+    created_at = time.mktime((2026, 12, 1, 15, 3, 42, 0, 0, -1))
+
+    assert format_session_dir(27, created_at) == "0027_2026-12-01_15_03_42"
+    assert format_session_dir(27, created_at, "cup stacking!") == "0027_2026-12-01_15_03_42_cup_stacking"
+    assert parse_session_dir("0027_2026-12-01_15_03_42") == (27, "2026-12-01_15_03_42", None)
+    assert parse_session_dir("0027_2026-12-01_15_03_42_cups") == (27, "2026-12-01_15_03_42", "cups")
+    assert parse_session_dir("0004_71c1f5_Arm1Robot") == (4, "71c1f5", "Arm1Robot")
+
+
+def test_an_unnamed_session_has_no_suffix(tmp_path):
+    paths = SessionPaths.allocate(tmp_path)
+
+    assert parse_session_dir(paths.root.name)[2] is None
+
+
+# --- which robot ------------------------------------------------------------
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    """The identifier files a robot could read, none present until a test writes one."""
+    files = {name: tmp_path / name for name in ("serial-number", "cpuinfo", "machine-id")}
+    monkeypatch.setattr(identity, "MACHINE_ID_FILES", tuple(files.values()))
+    monkeypatch.setattr(identity, "ID_FILE", tmp_path / "home" / "robot_id")
+    monkeypatch.setattr(identity.sys, "platform", "linux")
+    monkeypatch.setattr(identity.socket, "gethostname", lambda: "raspberrypi1.local")
+    return files
+
+
+def test_a_pi_is_known_by_its_cpu_serial_before_its_machine_id(machine):
+    """The serial survives a reflashed SD card; the machine id does not."""
+    machine["machine-id"].write_text("f00d\n")
+    machine["cpuinfo"].write_text("processor\t: 0\nSerial\t\t: 10000000a3b4c5d6\n")
+    from_cpuinfo = identity.derived_robot_id()
+    machine["serial-number"].write_text("10000000a3b4c5d6\x00")
+
+    assert identity.machine_id() == "10000000a3b4c5d6"
+    assert identity.derived_robot_id() == from_cpuinfo
+    assert re.fullmatch(r"[0-9a-f]{6}", from_cpuinfo)
+
+
+def test_a_cpuinfo_without_a_real_serial_falls_through(machine):
+    machine["cpuinfo"].write_text("Serial\t\t: 0000000000000000\n")
+    machine["machine-id"].write_text("f00d\n")
+
+    assert identity.machine_id() == "f00d"
+
+
+def test_a_machine_with_no_identifier_keeps_the_one_it_made_up(machine):
+    first = identity.derived_robot_id()
+
+    assert identity.ID_FILE.read_text().strip() == first
+    assert identity.derived_robot_id() == first
+
+
+def test_the_robot_folder_names_the_class_the_host_and_the_id(machine):
+    machine["machine-id"].write_text("f00d\n")
+
+    derived = RobotIdentity.resolve("Arm1Robot")
+    configured = RobotIdentity.resolve("Arm1Robot", "left station")
+
+    assert derived.dir_name == f"Arm1Robot_raspberrypi1_{derived.robot_id}"
+    assert derived.host == "raspberrypi1"
+    assert (configured.robot_id, configured.dir_name) == ("left station", "Arm1Robot_left_station")
 
 
 def test_a_session_can_adopt_a_directory_name_and_episode_index(
@@ -788,6 +861,28 @@ def test_a_session_can_adopt_a_directory_name_and_episode_index(
     assert session.paths.root == tmp_path / "0003_abcdef_testing"
     assert [e["episode"] for e in read_manifest(session.paths)] == [4]
     assert session.episode_count == 5
+
+
+def test_an_adopted_directory_moves_the_next_session_number_past_it(recorder):
+    """The robot reports this, so the controller's next choice clears it."""
+    session, _ = recorder
+
+    session.open_session(None, dir_name="0011_2026-12-01_15_03_42")
+    session.start_episode()
+    session.end_episode()
+
+    assert session.next_session == 12
+
+
+def test_an_episode_skips_the_indices_the_other_side_already_used(recorder):
+    """A take only the controller recorded left the robot's counter behind."""
+    session, _ = recorder
+
+    session.open_session(None, dir_name="0003_2026-12-01_15_03_42")
+    index = session.start_episode(min_index=2)
+    session.end_episode()
+
+    assert index == 2 and session.episode_count == 3
 
 
 def test_the_controller_records_what_reached_it_in_the_robots_layout(
@@ -1175,6 +1270,7 @@ class _AffinityRobot(Robot):
             is_recording=False,
             episode_count=0,
             session_dir_name=None,
+            next_session=0,
             end_episode=self._end,
             drop_episode=self._end,
             open_session=lambda name: None,
@@ -1187,7 +1283,7 @@ class _AffinityRobot(Robot):
         self._local_skills = {"cup": SimpleNamespace(pid=22)}
         self._bus_servers = [SimpleNamespace(pid=33)]
 
-    def _start(self, task=None, skill=None):
+    def _start(self, task=None, skill=None, min_index=None):
         self.recorder.is_recording = True
         return 0
 
@@ -1269,9 +1365,10 @@ class _SealRobot(Robot):
         self.recorder = SimpleNamespace(
             end_episode=seal,
             drop_episode=seal,
-            open_session=lambda name: None,
-            start_episode=lambda task=None, skill=None: 0,
+            open_session=lambda name, dir_name=None: self.opened.append((name, dir_name)),
+            start_episode=lambda task=None, skill=None, min_index=None: 0,
         )
+        self.opened: list[tuple] = []
         self._seal_thread = None
         self._record_request = 0
         # No cores to reserve: this robot has no encoder and no children.
@@ -1282,6 +1379,29 @@ class _SealRobot(Robot):
 
     def disconnect(self):
         pass
+
+
+def test_the_robot_files_the_session_under_the_name_the_controller_chose():
+    Robot._instance = None
+    robot = _SealRobot(lambda: None)
+
+    robot.start_recording(
+        SimpleNamespace(data={"request": 1, "session": "cups", "dir_name": "0005_2026-12-01_15_03_42_cups"}),
+        0.0,
+    )
+
+    assert robot.opened == [("cups", "0005_2026-12-01_15_03_42_cups")]
+
+
+@pytest.mark.parametrize("dir_name", ["../elsewhere", "a/b", ".."])
+def test_a_session_name_that_leaves_the_robots_folder_is_refused(dir_name):
+    """The name arrives off the wire and is joined onto a path."""
+    Robot._instance = None
+    robot = _SealRobot(lambda: None)
+
+    robot.start_recording(SimpleNamespace(data={"request": 1, "dir_name": dir_name}), 0.0)
+
+    assert robot.opened == []
 
 
 def test_sealing_an_episode_does_not_block_the_control_loop():
@@ -1516,6 +1636,7 @@ class _DeltaRobot(Robot):
         self.observation_buffers = {}
         self._last_obs_count = {}
         self.recorder = None
+        self.identity = None
         self._record_request = 0
         self._last_recording_sent = None
         self.skills_status_buffer = None
@@ -1631,10 +1752,12 @@ class _RecordingCtrl(Controller):
     boundary the moment the controller decides it.
     """
 
-    def __init__(self, *, controller: bool = False, robot: bool = True):
+    def __init__(
+        self, *, controller: bool = False, robot: bool = True, root: str = "recordings/controller"
+    ):
         self.cfg = SimpleNamespace(
             task="put the cup down",
-            recording=ControllerRecordingConfig(controller=controller, robot=robot),
+            recording=ControllerRecordingConfig(controller=controller, robot=robot, root=root),
         )
         self.events = {"rerecord_episode": False}
         self.last_observation = None
@@ -1785,6 +1908,87 @@ def test_a_robot_that_never_answers_does_not_hold_the_controller_back():
 
     (start,) = _starts(ctrl)
     assert start["dir_name"] is None
+
+
+ROBOT_DIR = "Arm1Robot_raspberrypi1_a3b4c5"
+
+
+def _per_robot_ctrl(tmp_path, *, controller=True, robot=True, next_session=None) -> _RecordingCtrl:
+    ctrl = _RecordingCtrl(controller=controller, robot=robot, root=str(tmp_path))
+    ctrl.robot_recording.update(enabled=True, robot_dir=ROBOT_DIR, next_session=next_session)
+    return ctrl
+
+
+def _sent_start(ctrl: _RecordingCtrl) -> dict:
+    return ctrl._record_request.data
+
+
+@pytest.mark.parametrize(
+    "on_controller, robot_next, expected",
+    [(None, 7, 7), ("0009_2026-11-30_10_00_00", 3, 10), ("0004_71c1f5_Arm1Robot", None, 5)],
+)
+def test_the_session_number_clears_both_sides(tmp_path, on_controller, robot_next, expected):
+    """A missing number on one side then means that side was not recording."""
+    if on_controller:
+        (tmp_path / ROBOT_DIR / on_controller).mkdir(parents=True)
+    ctrl = _per_robot_ctrl(tmp_path, next_session=robot_next)
+
+    ctrl.start_recording()
+
+    dir_name = _sent_start(ctrl)["dir_name"]
+    assert parse_session_dir(dir_name)[0] == expected
+    assert ctrl._pending_controller_start[2]["dir_name"] == dir_name
+
+
+def test_one_run_keeps_its_session_until_it_is_renamed(tmp_path):
+    ctrl = _per_robot_ctrl(tmp_path, robot=True, controller=False, next_session=2)
+    ctrl.start_recording(session="cups")
+    first = _sent_start(ctrl)["dir_name"]
+
+    ctrl.start_recording()
+    assert _sent_start(ctrl)["dir_name"] == first
+
+    ctrl.robot_recording["next_session"] = 3
+    ctrl.start_recording(session="plates")
+    renamed = _sent_start(ctrl)
+    assert parse_session_dir(first)[::2] == (2, "cups")
+    assert parse_session_dir(renamed["dir_name"])[::2] == (3, "plates")
+    assert renamed["session"] == "plates"
+
+
+def test_a_controller_only_take_skips_the_episodes_the_robot_recorded(tmp_path):
+    ctrl = _per_robot_ctrl(tmp_path, controller=True, robot=False, next_session=0)
+    ctrl.start_recording()
+    (start,) = _starts(ctrl)
+    ctrl.controller_recorder.calls.clear()
+    ctrl.controller_recorder.is_recording = False
+
+    ctrl.robot_recording.update(session=start["dir_name"], episode=4)
+    ctrl.start_recording()
+
+    (again,) = _starts(ctrl)
+    assert again["dir_name"] == start["dir_name"] and again["min_index"] == 4
+
+
+def test_the_robot_is_told_which_episodes_the_controller_recorded_alone(tmp_path):
+    ctrl = _per_robot_ctrl(tmp_path, next_session=0)
+    ctrl.start_recording()
+    ctrl.controller_recorder.session_dir_name = _sent_start(ctrl)["dir_name"]
+    ctrl.controller_recorder.episode_index = 3
+
+    ctrl.start_recording()
+
+    assert _sent_start(ctrl)["min_episode"] == 3
+
+
+def test_a_robot_that_does_not_name_its_folder_keeps_the_flat_layout(tmp_path):
+    """An older robot allocates the session itself; the controller follows it."""
+    ctrl = _RecordingCtrl(controller=True, robot=True, root=str(tmp_path))
+
+    ctrl.start_recording()
+
+    assert _sent_start(ctrl)["dir_name"] is None
+    assert ctrl._robot_recordings_root() == tmp_path
 
 
 def test_a_switch_flipped_mid_take_still_lets_stop_reach_both_sides():
