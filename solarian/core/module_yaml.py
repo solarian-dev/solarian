@@ -58,10 +58,11 @@ def read_module_field(module_name: str, key: str, default: float) -> float:
 def patch_actuator_fields(
     yaml_path: str, updates: dict[str, dict[str, Any]]
 ) -> list[str]:
-    """Set scalar fields on named actuators, preserving comments.
+    """Set fields on named actuators, preserving comments.
 
     Existing keys are replaced in place (trailing comments kept). Missing keys
-    are appended at the end of that actuator's block.
+    are appended at the end of that actuator's block. A dict is written as a
+    flow mapping and replaces the whole old value, block or flow.
     """
     path = os.path.abspath(yaml_path)
     if not os.path.isfile(path):
@@ -94,10 +95,20 @@ def patch_actuator_fields(
         if current_actuator not in updated:
             updated.append(current_actuator)
 
+    # Set when a replaced key held a block mapping: its child lines, deeper
+    # than this, belong to the old value and are dropped.
+    replaced_block_indent: Optional[int] = None
+
     for raw in lines:
         body, newline = _split_newline(raw)
         stripped = body.lstrip(" ")
         indent = len(body) - len(stripped) if stripped else len(body)
+
+        if replaced_block_indent is not None:
+            if stripped and indent > replaced_block_indent:
+                continue
+            if stripped:
+                replaced_block_indent = None
 
         if actuators_indent is None:
             if re.match(r"^\s*actuators\s*:", body):
@@ -150,6 +161,8 @@ def patch_actuator_fields(
                 for key in list(pending):
                     aliases = (key,) + (("homing_offset",) if key == "center_offset" else ())
                     if any(_field_line_re(alias).match(body) for alias in aliases):
+                        if isinstance(pending[key], dict):
+                            replaced_block_indent = indent
                         out.append(
                             f"{body[:indent]}{key}: {_format_value(pending.pop(key))}"
                             f"{trailing}{newline}"
@@ -290,4 +303,6 @@ def _format_value(value: Any) -> str:
         return value
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_format_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k}: {_format_value(v)}" for k, v in value.items()) + "}"
     return str(value)

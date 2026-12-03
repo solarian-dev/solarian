@@ -244,6 +244,20 @@ The moves deliberately run above the configured limits — that is the only way 
 
 Action mode asks for one more placement, then verifies the model can travel the full amplitude both ways from that pose and aborts naming the joint in the way, because an out-of-reach sweep comes back clipped and the clip is what gets measured. The arm returns to where it was when the command started, including when the run aborts partway. See [Latency & Synchronization](/docs/latency) for what each number corrects and why.
 
+#### `tune-arm`
+
+```bash
+solarian tune-arm [tune=false] ['joints=[<joint>,...]'] [disagreement=25] [seed=0]
+```
+
+Tests whether the arm follows a policy's chunks cleanly, and with `tune=true` tunes its motor gains until it does. Run it after `calibrate-arm`, because the chunks are timed with the `action_latency` that command measured.
+
+You place the arm where the task works. It then follows about 25 seconds of chunks shaped like a UMI policy's: a new 16-step plan every second, anchored 600 ms in the past, each 25 mm off the last. The path holds still, sweeps a lifted figure-eight with a wrist twist, then dashes between four corners and stops at each. The run is scored against three marks: ringing on the worst joint after its delay is shifted out (the *shape*, at most 0.7), tool-tip motion over commanded (at most 2.5), and jitter while holding still (at most 0.1°).
+
+With `tune=true` it sweeps the gains the motors' bus declares, on the joints that failed or on the worst joint if none did. Robstride sweeps `loc_kp` 40, 30, 20 and 15, then `spd_kp` 6 and 4; Feetech sweeps `P_Coefficient`, then `D_Coefficient`. Between candidates the arm parks at its rest pose, or asks you to hold it when it has none, while the motors take the new gains with torque off. The candidate with the lowest shape plus a lag penalty is written to each tuned joint's `motor_params`. Lowering a gain always lowers the shape and always adds lag, and the penalty keeps the sweep from choosing a clean but late arm.
+
+Each run's metrics and plots go to `reports/tune-arm/<arm>/<time>/`.
+
 #### `write-robot-calibration`
 
 ```bash
@@ -394,6 +408,20 @@ solarian write-controller-calibration
 
 Writes the calibration values from YAML into the controller hardware.
 
+### `analyze-policy`
+
+```bash
+solarian analyze-policy skill=<conf/skills file> ['stages=[preflight,tracking,benchmark]'] [trials=5] [confirm=false]
+solarian analyze-policy report=<report folder>
+solarian analyze-policy 'compare=[<before folder>,<after folder>]'
+```
+
+Checks an arm, gripper, camera and policy together, and writes a report that ends with what to fix. Run it with the robot, the relay and the policy server up. The skill's yaml needs a `check:` block; [Policy readiness](/docs/policy_readiness) walks through it and through reading the report.
+
+It runs three stages. **preflight** reads the configuration and moves nothing. **tracking** sends synthetic chunks shaped like the policy's from wherever the policy runs, and scores how the arm follows them. **benchmark** runs the policy for `trials` trials, with a vision model judging each one from the wrist camera.
+
+Each episode is recorded on the robot. The report goes to `reports/analyze-policy/<skill>/<time>/`. Its motion analysis reads the robot's recordings, so when they are not on this host, run `report=<folder>` where they are. `compare=` lines two reports up, which is how a change is judged.
+
 ### `run-server`
 
 ```bash
@@ -425,6 +453,14 @@ solarian record num_episodes=10 episode_time_s=20
 The same teleop loop as `run-controller`, cut into episodes: reset the scene, record for `episode_time_s`, seal, repeat. Press `delete` during an episode to throw it away and record it again — the index is reused, so a bad take leaves no gap — `r` to seal early, and quit the UI to end the session.
 
 `conf/commands/record.yaml` holds only the shape of the session (`name`, `num_episodes`, `episode_time_s`, `reset_time_s`, `tasks`). The `recording:` block in `conf/controller.yaml` picks which sides record: the robot, into `recordings/robot/<robot>/`, and the controller, into `recordings/controller/<robot>/`, where `<robot>` is the folder for this robot instance. The robot's `conf/robot.yaml` `recording:` block holds how the robot stores its episodes. The command refuses to start when neither side would record. See [Recording](/docs/recording).
+
+### `analyze-episode`
+
+```bash
+solarian analyze-episode session=<folder> episode=0 arm=<module> [gripper=<module>]
+```
+
+Writes the motion half of an [`analyze-policy`](#analyze-policy) report for one recorded robot episode: how the arm followed what it was commanded, how the policy's consecutive chunks agreed, inference timing, and how the gripper followed. Each value is checked against the same marks, and the report ends with what to do about the ones that fail. The episode needs traces, which the robot records unless `conf/robot.yaml` sets `recording.trace: false`. Run it where the session is, usually the robot host. The report goes to `reports/analyze-episode/<session>_<episode>/`.
 
 ## Training & data commands
 

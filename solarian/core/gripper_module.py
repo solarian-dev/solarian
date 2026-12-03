@@ -228,7 +228,7 @@ class GripperModule(ActuatorModule):
         self._ensure_scalar_interpolator()
         cmd = None
         if self.interp is not None:
-            cmd = float(self.interp(time.monotonic()))
+            cmd = self.commanded_value = float(self.interp(time.monotonic()))
             self._write_scalar(cmd)
         self._publish_aperture_status(cmd=cmd)
 

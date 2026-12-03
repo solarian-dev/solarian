@@ -24,6 +24,10 @@ class ComponentBus(abc.ABC):
     def __init__(self, port: str, components: Mapping[str, Component], calibration=None):
         self.port = port
         self.components = components
+        #: When each value the last :meth:`read` returned reached this host,
+        #: as ``time.monotonic()``, for a bus that answers reads from replies
+        #: that came in earlier. Empty where the read takes the sample itself.
+        self.sample_times: Dict[str, float] = {}
 
     @property
     @abc.abstractmethod
@@ -45,6 +49,16 @@ class ComponentBus(abc.ABC):
     def read(self, data_type: type[Data], component_names: list[str], normalize: bool = True) -> Dict[str, Any]:
         """Read values from components on this bus."""
         pass
+
+    def read_sampled(
+        self, data_type: type[Data], component_names: list[str], normalize: bool = True
+    ) -> tuple[Dict[str, Any], Dict[str, float]]:
+        """:meth:`read`, and the :attr:`sample_times` of what it returned.
+
+        One call, so a bus in another process answers both in one round trip.
+        """
+        values = self.read(data_type, component_names, normalize=normalize)
+        return values, self.sample_times
 
     def write_calibration(self, calibration_dict: dict[str, MotorCalibration]) -> dict[str, MotorCalibration]:
         """Write calibration parameters to the actuators and cache them.

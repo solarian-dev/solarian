@@ -31,6 +31,9 @@ class ModuleBus():
         #: When each component last sampled, as reported by the buses on the
         #: most recent :meth:`read`.
         self.capture_timestamps: Dict[str, float] = {}
+        #: The buses' :attr:`~solarian.core.component_bus.ComponentBus.sample_times`
+        #: for the components of the most recent :meth:`read`.
+        self.sample_times: Dict[str, float] = {}
         
     def add_components(self, components: Dict[str, Component]):
         for name, component in components.items():
@@ -116,12 +119,14 @@ class ModuleBus():
     def read(self, data_type: type[Data], component_names: list[str], normalize: bool = True) -> Dict[str, Any]:
         """Read values from components."""
         result = {}
+        self.sample_times = {}
         for port, component_bus in self.component_bus_by_port.items():
             # group component reads by port
             names_bus = [name for name in component_names if name in self.components_by_port[port]]
             if names_bus:
                 data = component_bus.read(data_type, names_bus, normalize=normalize)
                 result.update(data)
+                self.sample_times.update(component_bus.sample_times)
                 if isinstance(component_bus, ArchivesFrames):
                     self.capture_timestamps.update(component_bus.capture_timestamps)
         return result

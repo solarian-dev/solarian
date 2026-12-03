@@ -50,6 +50,8 @@ dependencies = [
     "pyarrow",
     "matplotlib",
     "plotly",
+    # The analysis reports' summary, rendered into report.html (rich needs it too).
+    "markdown-it-py",
     "pillow",
     "imageio==2.34.0",
     "imageio-ffmpeg",

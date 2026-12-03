@@ -45,6 +45,7 @@ EPISODE_FILE = "episode.json"
 TABLE_FILE = "episode.parquet"
 EPISODES_DIR = "episodes"
 VIDEO_DIR = "video"
+TRACE_DIR = "trace"
 
 #: ``0042_2026-12-01_15_03_42_cup_stacking`` -> number, stamp, name.
 _SESSION_DIR = re.compile(r"^(\d+)_(\d{4}-\d{2}-\d{2}_\d{2}_\d{2}_\d{2})(?:_(.+))?$")
@@ -137,6 +138,9 @@ class SessionPaths:
 
     def video_path(self, index: int, camera_name: str) -> Path:
         return self.episode_dir(index) / VIDEO_DIR / f"{camera_name}.mp4"
+
+    def trace_path(self, index: int, stream: str) -> Path:
+        return self.episode_dir(index) / TRACE_DIR / f"{stream}.parquet"
 
     def next_episode_index(self) -> int:
         """One past the highest directory present, so a resumed session appends."""
@@ -250,6 +254,8 @@ class EpisodeMeta:
     #: Running sums, not finals, so global normalisation aggregates in
     #: O(episodes) rather than re-reading every frame.
     stats: dict[str, dict] = field(default_factory=dict)
+    #: Streams under ``trace/``: one per traced module, one per skill stream.
+    traces: list[str] = field(default_factory=list)
 
     @property
     def duration(self) -> float:

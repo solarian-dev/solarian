@@ -17,6 +17,7 @@ import time
 from multiprocessing.managers import SharedMemoryManager
 
 from solarian.core.action import Action, ActionType, ModuleAction
+from solarian.core.skill import trace_actions
 from solarian.core.skill_registry import load_skill_class
 from solarian.core.event import event_inbox_for
 from solarian.core.execution import ExecutionPlace
@@ -159,6 +160,7 @@ class ServerSkillHost:
             skill.action_queues = self.action_queues
             skill.skills_status_buffer = self.skills_status_buffer
             skill.event_inbox = event_inbox_for(skill)
+            skill.trace_outbox = event_inbox_for(skill)
             skill.start()
         except ConfigError as exc:
             logger.error("Could not start skill '%s': %s", name, exc)
@@ -241,7 +243,12 @@ class ServerSkillHost:
                 while len(slots) <= index:
                     slots.append({})
                 slots[index][module_name] = module_action.to_dict()
-        return [Action(action_type=ActionType.MODULE_ACTION, data=slot) for slot in slots]
+        traces = [
+            action
+            for skill in [*self._local_skills.values(), *(s for s, _ in self._stopping.values())]
+            for action in trace_actions(skill)
+        ]
+        return [Action(action_type=ActionType.MODULE_ACTION, data=slot) for slot in slots] + traces
 
     def drain_status_records(self) -> list[dict]:
         records = self.skills_status_buffer.drain()

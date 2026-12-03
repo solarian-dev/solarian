@@ -1,3 +1,5 @@
+import glob
+import os
 import time
 import importlib
 import logging
@@ -32,6 +34,38 @@ def name_process(name: str) -> None:
             comm.write(name[:15])
     except OSError:
         pass
+
+
+def set_niceness(nice: int, who: str) -> None:
+    """Run this thread, and the threads it starts from now on, at niceness ``nice``.
+
+    On Linux niceness is per thread, so call it before starting the threads
+    that should share it. Below 0 needs root, ``CAP_SYS_NICE`` or a nice
+    limit that allows it; without one ``who`` keeps its niceness and says so.
+    """
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, nice)
+    except OSError as exc:
+        import getpass
+
+        logging.getLogger(__name__).warning(
+            "%s: cannot run at niceness %d (%s), so it competes with every other "
+            "process for the CPU. Allow it with the line '%s - nice %d' in "
+            "/etc/security/limits.d/solarian.conf, then log in again.",
+            who, nice, exc, getpass.getuser(), nice,
+        )
+
+
+def cpu_governors() -> set[str]:
+    """The CPU frequency governors in force, one per policy; empty where Linux does not expose them."""
+    governors = set()
+    for path in glob.glob("/sys/devices/system/cpu/cpufreq/policy*/scaling_governor"):
+        try:
+            with open(path) as f:
+                governors.add(f.read().strip())
+        except OSError:
+            continue
+    return governors
 
 
 # TODO reimplement

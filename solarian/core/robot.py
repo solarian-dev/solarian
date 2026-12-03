@@ -25,7 +25,7 @@ from solarian.core.data import ImageData, set_image_jpeg_quality
 from .module import Module
 from .bus_server import BusServer, BusClient
 from solarian.core import Observation
-from solarian.utils import profile, manual_profile, get_class, busy_wait, StatusBoard, setup_process_logging
+from solarian.utils import profile, manual_profile, get_class, busy_wait, StatusBoard, setup_process_logging, cpu_governors
 from solarian.utils.configs import ConfigError, config_error_in
 from solarian.utils.profiling import merge_stats as merge_profiling_stats
 from solarian.utils.shared_memory.observation_buffer import ObservationBuffer
@@ -35,7 +35,12 @@ from solarian.conf import settings
 from solarian.core.action import ActionType, ModuleAction, action_handler
 from solarian.core.event import EventHost, event_inbox_for
 from solarian.core.execution import ExecutionMode
-from solarian.core.skill import SkillStatus, failure_reason, refuse_disabled_modules
+from solarian.core.skill import (
+    SkillStatus,
+    drain_traces,
+    failure_reason,
+    refuse_disabled_modules,
+)
 from solarian.core.skill_registry import load_skill_class
 
 import logging
@@ -510,6 +515,7 @@ class Robot(EventHost, ABC):
                 components=all_components,
                 calibration=all_calibration or None,
                 server_conns={n: p[0] for n, p in pipes.items()},
+                nice=min(self.modules[n].cfg.nice for n in module_names),
             )
             server.start()
             server.ready_event.wait(timeout=30)
@@ -755,6 +761,7 @@ class Robot(EventHost, ABC):
                             self.recorder.note_module_action(
                                 module_name, module_action
                             )
+                    self._drain_traces()
                 observation = self.get_observation()
                 # Before the send, which compresses the observation in place.
                 # This is also the event the episode table is keyed on:
@@ -771,6 +778,31 @@ class Robot(EventHost, ABC):
             except Exception as e:
                 logger.exception(f"Observation sender error: {e}")
             time.sleep(0.005)
+
+    def _drain_traces(self) -> None:
+        """Hand the modules' per-tick rows and this robot's skills' rows to the recorder."""
+        for module_name, module in self.modules.items():
+            if module.trace_channel is not None:
+                rows = module.trace_channel.drain()
+                if len(rows):
+                    self.recorder.note_trace_rows(
+                        module_name, module.trace_channel.columns, rows
+                    )
+        # Copied first: the main loop starts and reaps skills while this runs.
+        stopping = list(self._stopping_skills.values())
+        for skill in [*list(self._local_skills.values()), *(s for s, _ in stopping)]:
+            for stream, row in drain_traces(skill):
+                self.recorder.note_trace_row(stream, row)
+
+    @action_handler(ActionType.TRACE)
+    def _handle_trace(self, action, t_now: float) -> bool:
+        """A trace row from a skill running on the relay or the controller."""
+        if self.recorder is not None:
+            stream = str(action.data.get("stream") or "")
+            row = action.data.get("row")
+            if stream and isinstance(row, dict):
+                self.recorder.note_trace_row(stream, row)
+        return True
 
     def _recording_snapshot(self) -> tuple[bool, bool, int, int, str | None, int | None]:
         recorder = self.recorder
@@ -906,6 +938,7 @@ class Robot(EventHost, ABC):
         skill.action_queues = self.action_queues
         skill.skills_status_buffer = self.skills_status_buffer
         skill.event_inbox = event_inbox_for(skill)
+        skill.trace_outbox = event_inbox_for(skill)
         self._local_skills[skill.skill_name] = skill
         skill.start()
         return skill
@@ -1278,6 +1311,14 @@ class Robot(EventHost, ABC):
         for queue in self.action_queues.values():
             queue.open_tap(self.shm_manager)
 
+        if cfg.trace:
+            from solarian.core.recording.trace import TraceChannel
+
+            for module in self.modules.values():
+                columns = module.trace_columns()
+                if columns:
+                    module.trace_channel = TraceChannel(self.shm_manager, columns)
+
     def _archive_shape(self, sensor_cfg) -> tuple[int, int, int]:
         """``(height, width, 3)`` of the frames this camera will archive."""
         if self.is_sim:
@@ -1355,10 +1396,17 @@ class Robot(EventHost, ABC):
             self.recorder.open_session(session, dir_name=dir_name)
         elif session:
             self.recorder.open_session(session)
+        cameras = action.data.get("cameras")
+        if cameras is not None and not (
+            isinstance(cameras, list) and all(isinstance(c, str) for c in cameras)
+        ):
+            logger.warning("Ignoring camera list %r from the controller", cameras)
+            cameras = None
         self.recorder.start_episode(
             task=action.data.get("task"),
             skill=action.data.get("skill"),
             min_index=action.data.get("min_episode"),
+            cameras=cameras,
         )
         self._reserve_encoder_core()
         return True
@@ -1387,7 +1435,14 @@ class Robot(EventHost, ABC):
         and the deeper the queue the longer the freeze. Recording itself stops
         immediately either way: the recorder clears its flag before any of the
         blocking work.
+
+        The controller repeats a boundary until it sees it acknowledged, so the
+        stop being sealed arrives again while it seals; waiting for that seal
+        here would freeze the loop for all of it, and drop every command sent
+        meanwhile as stale.
         """
+        if self._seal_thread is not None and self._seal_thread.is_alive():
+            return
         self._await_seal()
 
         def seal_then_widen():
@@ -1461,6 +1516,15 @@ class Robot(EventHost, ABC):
                 # BusClient proxy.  Modules keep their own processes; they just
                 # talk to the server instead of opening the port themselves.
                 self._start_shared_bus_servers()
+                governors = cpu_governors() - {"performance"}
+                if governors:
+                    logger.warning(
+                        "CPU frequency governor is %s: the clock slows between control "
+                        "ticks, and ticks run late while it speeds back up. The "
+                        "'performance' governor holds it at full speed: "
+                        "https://solarian.dev/docs/latency",
+                        ", ".join(sorted(governors)),
+                    )
 
             from solarian.core.recording.identity import RobotIdentity
 

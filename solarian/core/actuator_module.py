@@ -36,6 +36,11 @@ logger = logging.getLogger("module")
 #: cap would silently slow planned moves; far over it, it stops nothing.
 SPEED_BACKSTOP_MARGIN = 1.5
 
+_MOTION_ACTION_TYPES = frozenset(int(t) for t in (
+    ActionType.SCHEDULE_L, ActionType.SCHEDULE_J, ActionType.MOVE_L,
+    ActionType.MOVE_J, ActionType.SERVO_L, ActionType.SERVO_J,
+))
+
 
 class ActuatorModule(Module):
     """Module with actuators: torque, calibration sweep, trajectory interpolators."""
@@ -77,6 +82,8 @@ class ActuatorModule(Module):
         # Interpolator runtime (pose / scalar / joint).
         self.interp: TrajectoryInterpolator | None = None
         self.last_waypoint_time: float = 0.0
+        #: The scalar the last control_step wrote; NaN before the first.
+        self.commanded_value = float("nan")
         self.speed_kwargs: dict[str, Any] = {}
         self._late_waypoint_warn_t: float = 0.0
         self._late_waypoint_suppressed: int = 0
@@ -622,6 +629,40 @@ class ActuatorModule(Module):
             self.interp = self.interp.trim(t_now, t_now)
         return True
 
+    @action_handler(ActionType.RELAX)
+    def _handle_relax(self, action: ModuleAction, t_now: float) -> bool:
+        """Cut torque until the next motion command.
+
+        The trajectory goes with it, so that command starts from where the
+        module lies rather than snapping back to the last target.
+        """
+        self.interp = None
+        self.last_waypoint_time = 0.0
+        self.commanded_value = float("nan")
+        self.disable_torque()
+        self.relaxed = True
+        logger.info("Module '%s': torque off until its next motion command", self.name)
+        return True
+
+    def initialize_hardware(self) -> None:
+        super().initialize_hardware()
+        if self.cfg.start_relaxed:
+            self._handle_relax(ModuleAction(ActionType.RELAX), time.monotonic())
+
+    def energise(self) -> None:
+        """Take torque again after ``RELAX``, holding where the module lies.
+
+        A bus whose motors keep their last goal while limp has to hold the
+        measured position before torque comes on; such a module overrides this.
+        """
+        self.enable_torque()
+        self.relaxed = False
+
+    def _dispatch_action(self, action: ModuleAction, t_now: float) -> bool:
+        if self.relaxed and int(action.action_type) in _MOTION_ACTION_TYPES:
+            self.energise()
+        return super()._dispatch_action(action, t_now)
+
     @action_handler(ActionType.CANCEL_TRAJECTORY)
     def _handle_cancel_trajectory(self, action: ModuleAction, t_now: float) -> bool:
         """Drop what is still queued and hold where the trajectory is now.
@@ -644,7 +685,15 @@ class ActuatorModule(Module):
         if self._is_scalar_interpolator():
             self._ensure_scalar_interpolator()
             if self.interp is not None:
-                self._write_scalar(float(self.interp(time.monotonic())))
+                self.commanded_value = float(self.interp(time.monotonic()))
+                self._write_scalar(self.commanded_value)
+
+    def trace_columns(self) -> list[str]:
+        """Synced time and the value written, for a scalar module such as a gripper."""
+        return ["t", "cmd"] if self._is_scalar_interpolator() else []
+
+    def trace_values(self) -> list[float]:
+        return [synced_time(), self.commanded_value]
 
     def update_observations(self):
         """Publish actuator state, typed when a schema describes this module.

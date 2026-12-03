@@ -257,12 +257,26 @@ class ModuleConfig(BaseModel):
     #: Seconds between a reading being physically true and this module
     #: stamping it, subtracted at the point of stamping in
     #: ``update_observations`` so every consumer sees the corrected instant.
+    #: On a bus that reports when each value arrived (Robstride), only the
+    #: part before it reached this host: the age since is measured per read.
     #: Measured by ``solarian calibrate-arm`` / ``calibrate-gripper``.
     receive_latency: float = 0.0
 
     #: What this module does when the robot's action-link watchdog fires. See
     #: :class:`SafeState`.
     link_lost: SafeState = SafeState.HOLD
+
+    #: Cut torque once the module is set up, and keep it off until its first
+    #: motion command. For an arm left where it rests between runs, whose
+    #: motors would otherwise heat holding it there.
+    start_relaxed: bool = False
+
+    #: Scheduling niceness of the module's process and of the bus server on
+    #: its port, from -20 (first) to 19; a bus server shared by several
+    #: modules takes the lowest. Below 0 keeps the loop on time while the
+    #: host is busy, and needs permission: see
+    #: https://solarian.dev/docs/latency. A module run inline keeps its host's.
+    nice: int = Field(default=0, ge=-20, le=19)
 
     #: Operator-chosen home (normalized joint values), written by ``solarian calibrate``.
     #: Skill poses like ``move.yaml`` ``home`` are a separate vocabulary.
@@ -451,6 +465,11 @@ class RecordingConfig(ArchiveConfig):
     #: Whether the robot starts encoders at all. A controller can only ask a
     #: robot with this on to record.
     enabled: bool = True
+    #: Also store, per episode, what each arm and gripper commanded on every
+    #: tick and what each skill traced (a policy's chunks and timings), under
+    #: ``trace/``. What ``solarian analyze-episode`` reads; about 30 floats a
+    #: tick per arm.
+    trace: bool = True
 
 
 class ControllerRecordingConfig(ArchiveConfig):

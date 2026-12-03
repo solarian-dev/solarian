@@ -45,6 +45,7 @@ recordings/
 │       └── episodes/000000/
 │           ├── episode.json
 │           ├── episode.parquet
+│           ├── trace/<stream>.parquet
 │           └── video/<module>.<field>.mp4
 └── controller/Arm1Robot_raspberrypi1_a3b4c5/
     └── 0003_2026-12-01_15_03_42_cup_stacking/
@@ -63,8 +64,11 @@ A session directory is `<number>_<YYYY-MM-DD_HH_mm_ss>`, followed by `_<name>` w
   <Property name="episode.parquet" type="one per episode">
     Every low-dimensional signal — observations, the actions the robot received, and one frame index per camera. Zstd-compressed, written in row groups as the episode runs, so a hard kill costs one row group rather than the episode.
   </Property>
+  <Property name="trace/<stream>.parquet" type="robot side, written at seal">
+    How the motion was produced, for diagnosing it rather than training on it. An arm's stream has one row per control tick: the pose it commanded, the joints IK wrote and measured, whether the joint speed limit cut the step short, and how often a new chunk replanned or re-seeded the trajectory. A gripper's has its commanded width. A skill adds its own streams with `self.trace(stream, **row)`; `UMISkill` writes `policy`, one row per inference with the whole predicted chunk, the part it sent, and the timing of each stage. Read one with `Session(path).read_trace(episode, stream)`. Turn them off with `recording.trace: false` in `conf/robot.yaml`.
+  </Property>
   <Property name="episode.json" type="written at seal">
-    Selection metadata: duration, row count, status, task, measured rate per module, per-camera frame count and coverage, and running statistic sums. Enough to choose episodes without opening a parquet file.
+    Selection metadata: duration, row count, status, task, measured rate per module, per-camera frame count and coverage, the trace streams written, and running statistic sums. Enough to choose episodes without opening a parquet file.
   </Property>
   <Property name="manifest.jsonl" type="append-only">
     The durability ledger, fsynced per line. A torn last line costs you one entry instead of the record of what has already been uploaded.
@@ -114,6 +118,8 @@ recording:
 `x264_options` goes straight to libx264, over the top of whatever `preset` chose. Reach for it before reaching for a faster preset: a preset moves a dozen settings at once, and usually only one of them is paying for itself. Here that one is motion estimation. `subme=0:me=dia` coarsens the search for an eighth of the encode cost, 0.1 dB, and no extra bytes — `crf` spends bits to the same quality whichever search found the match, and this scene gains nothing from the finer one. Dropping to `superfast` saves the same CPU and doubles the file.
 
 `queue_size` is worth more thought than it looks. An encoder's cost tracks how much the scene is moving — on a Pi 5 the bitrate of a take and the rate the robot samples its own signals correlate at about −0.95 — so a busy stretch puts it over budget for a few seconds at a time. The encoder therefore runs at a lower scheduler priority than the camera and the control loop: it is the only consumer that can afford to wait, because it has a queue, whereas a frame the camera never captured is gone. The queue is the room it has to fall behind in and catch up afterwards, and it costs `width * height * 3` bytes a slot — at 1014x760 that is 2.3 MB, so 256 slots is 8 seconds of slack for 590 MB.
+
+Every encoder also takes CPU from the control loop. While an episode is open the encoders share one reserved core, and the modules get the rest. An episode that only needs some views can say so: `controller.start_recording(task, cameras=["left_wrist_camera"])` encodes only that camera module and leaves the other cameras' frame columns unset. `analyze-policy` records this way, so the arm it measures runs as it would without a recording.
 
 Coverage — the fraction of grid slots backed by a distinct capture — is as much a statement about the clock as about the camera. Each slot keeps the first capture that lands in it and discards the rest, so what matters is not only that a frame arrived but that it is dated correctly. Date it on arrival and the scheduler's jitter decides: on a loaded Pi 5 the gap between consecutive arrival stamps ranged from 12 to 50 ms against a 33 ms interval, putting 18% of captures into a slot already taken and costing that much coverage while the camera had missed nothing at all. Where the hardware timestamps its own frames the bus uses that instead, which is exact and evenly spaced; libcamera reports `SensorTimestamp`, and with it the same test records every frame. `receive_latency` remains the fallback for cameras that cannot say, and being a constant it can correct the average delay but never the jitter.
 

@@ -22,7 +22,7 @@ import logging
 import traceback as _tb
 from multiprocessing import Process, Event, Queue as MpQueue
 from multiprocessing.connection import Connection, Pipe, wait as conn_wait
-from typing import Any, Dict, cast, TYPE_CHECKING
+from typing import Any, Callable, Dict, cast, TYPE_CHECKING
 
 from solarian.core.camera_bus import ArchivesFrames
 from solarian.core.component_bus import ComponentBus
@@ -53,9 +53,11 @@ class BusServer(Process):
         components: Dict[str, "Component"],
         calibration: Dict[str, "MotorCalibration"] | None,
         server_conns: Dict[str, Connection],
+        nice: int = 0,
     ):
         super().__init__(daemon=True)
         self._port = port
+        self._nice = nice
         self._bus_class = bus_class
         self._components = components
         self._calibration = calibration
@@ -76,7 +78,7 @@ class BusServer(Process):
     # ------------------------------------------------------------------
 
     def run(self):
-        from solarian.utils import name_process, setup_process_logging
+        from solarian.utils import name_process, set_niceness, setup_process_logging
 
         name_process(f"bus:{os.path.basename(self._port)}")
         # Ctrl+C reaches this process too, and acting on it would drop the
@@ -84,6 +86,9 @@ class BusServer(Process):
         # shutdown sentinel on the connection is the only stop it answers to.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         setup_process_logging(logger_name=None, log_queue=self._log_queue, install_fallback=False)
+        # Before connecting, so the bus's receive threads inherit it.
+        if self._nice:
+            set_niceness(self._nice, f"BusServer on {self._port}")
         bus = None
 
         try:
@@ -100,6 +105,7 @@ class BusServer(Process):
             self.ready_event.set()
 
             conn_list = list(self._server_conns.values())
+            failed: Dict[Connection, Exception] = {}
 
             while True:
                 # Block until at least one client sends a request
@@ -110,7 +116,7 @@ class BusServer(Process):
 
                 for conn in ready:
                     try:
-                        method, args, kwargs = conn.recv()
+                        method, args, kwargs, reply = conn.recv()
                     except (EOFError, OSError):
                         # Client disconnected
                         conn_list = [c for c in conn_list if c is not conn]
@@ -119,14 +125,7 @@ class BusServer(Process):
                     if method == _SHUTDOWN_SENTINEL:
                         return
 
-                    try:
-                        result = getattr(bus, method)(*args, **kwargs)
-                        conn.send((result, None))
-                    except Exception as exc:
-                        try:
-                            conn.send((None, exc))
-                        except Exception:
-                            conn.send((None, RuntimeError(str(exc))))
+                    serve_request(conn, functools.partial(getattr, bus), method, args, kwargs, reply, failed)
 
                 if not conn_list:
                     break
@@ -147,6 +146,45 @@ class BusServer(Process):
                     pass
             # logger.info(f"BusServer on {self._port} terminated")
 
+
+def serve_request(
+    conn: Connection,
+    resolve: Callable[[str], Callable[..., Any]],
+    method: str,
+    args: tuple,
+    kwargs: dict,
+    reply: bool,
+    failed: Dict[Connection, Exception],
+) -> None:
+    """Run one ``BusClient`` request, answering it if *reply*.
+
+    A request posted without a reply that fails leaves its error in *failed*;
+    the client's later posts are skipped and its next call gets the error.
+    """
+    if conn in failed:
+        if reply:
+            _send_reply(conn, None, failed.pop(conn))
+        return
+    try:
+        result = resolve(method)(*args, **kwargs)
+    except Exception as exc:
+        if reply:
+            _send_reply(conn, None, exc)
+        else:
+            failed[conn] = exc
+        return
+    if reply:
+        _send_reply(conn, result, None)
+
+
+def _send_reply(conn: Connection, result: Any, error: Exception | None) -> None:
+    if error is None:
+        conn.send((result, None))
+        return
+    try:
+        conn.send((None, error))
+    except Exception:
+        conn.send((None, RuntimeError(str(error))))
 
 # ======================================================================
 # Client (drop-in replacement for a ComponentBus)
@@ -189,11 +227,17 @@ class BusClient(ArchivesFrames, ComponentBus):
         return functools.partial(self._call, name)
 
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        self._conn.send((method, args, kwargs))
+        self._conn.send((method, args, kwargs, True))
         result, error = self._conn.recv()
         if error is not None:
             raise error
         return result
+
+    def _post(self, method: str, *args: Any, **kwargs: Any) -> None:
+        """Queue a request without waiting for it. The server serves a
+        client's requests in order, so a later call still sees its effect,
+        and an error it raised is raised by that call instead."""
+        self._conn.send((method, args, kwargs, False))
 
     # -- ComponentBus interface ----------------------------------------
 
@@ -208,7 +252,9 @@ class BusClient(ArchivesFrames, ComponentBus):
         self._connected = False
 
     def read(self, data_type: type[Data], component_names: list[str], normalize: bool = True) -> Dict[str, Any]:
-        values = self._call("read", data_type, component_names, normalize=normalize)
+        values, self.sample_times = self._call(
+            "read_sampled", data_type, component_names, normalize=normalize
+        )
         # The bus doing the capture is in another process, so the archive is
         # tapped here, on the frame as it arrives. For a simulated camera this
         # is also the only frame there is: MuJoCo renders straight to the
@@ -223,7 +269,9 @@ class BusClient(ArchivesFrames, ComponentBus):
         # snap teleports MuJoCo qpos; hardware buses have no such kwarg.
         if snap:
             return self._call("write", values, normalize=normalize, snap=True)
-        return self._call("write", values, normalize=normalize)
+        # A module's tick would otherwise wait out the frames going onto the
+        # wire; its next read waits behind them instead, if they are still going.
+        self._post("write", values, normalize=normalize)
 
     def configure(self, params: dict[str, int], component_names: list[str]):
         return self._call("configure", params, component_names)

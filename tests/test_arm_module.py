@@ -11,6 +11,8 @@ from solarian.core.action import ActionType, ModuleAction
 from solarian.core.arm_module import ArmModule
 from solarian.core.configs import InterpolatorType
 from solarian.core.pose import compose_ee_delta
+from solarian.core.clock_sync import synced_time
+from solarian.utils.trajectory_interpolator import PoseTrajectoryInterpolator, pose_distance
 
 
 class _Field:
@@ -247,15 +249,71 @@ def test_schedule_l_never_drops_timestamps():
     captured: dict = {}
 
     module._cancel_joint_motion = lambda: captured.setdefault("cancelled", True)
-    module._schedule_pose_waypoint = (
-        lambda pose, target_time_wall, t_now: captured.update(
-            pose=pose, wall=target_time_wall
-        )
+    module._schedule_pose_run = (
+        lambda poses, times, t_now: captured.update(poses=poses, times=times)
     )
 
-    module.scheduleL([0.1, 0.2, 0.3, 0.0, 0.0, 0.0], 123.0)
+    module.scheduleL([0.1, 0.2, 0.3, 0.0, 0.0, 0.0], synced_time() + 0.5)
     assert captured["cancelled"] is True
-    assert captured["wall"] == 123.0
+    assert captured["times"] == [pytest.approx(time.monotonic() + 0.5, abs=0.05)]
+
+
+@pytest.mark.parametrize("overlap", [0.0, 0.25], ids=["appends", "replans"])
+def test_a_chunk_scheduled_at_once_follows_the_waypoint_by_waypoint_trajectory(overlap):
+    """Some waypoints are faster than the speed limit, so it stretches them."""
+    rng = np.random.default_rng(1)
+    start = PoseTrajectoryInterpolator(
+        np.array([0.0, 0.3]), np.array([[0.3, 0.0, 0.2, 0.0, 3.0, 0.0], [0.32, 0.01, 0.2, 0.1, 2.9, 0.0]])
+    )
+    poses = np.array([0.32, 0.01, 0.2, 0.1, 2.9, 0.0]) + np.cumsum(
+        rng.normal(0.0, [0.01, 0.01, 0.01, 0.15, 0.15, 0.15], size=(9, 6)), axis=0
+    )
+    times = 0.3 - overlap + 0.1 * np.arange(1, 10)
+    speed = {"max_pos_speed": 0.15, "max_rot_speed": 1.5}
+
+    one_by_one, last = start, 0.3
+    for pose, t in zip(poses, times):
+        one_by_one = one_by_one.schedule_waypoint(pose, t, curr_time=0.1, last_waypoint_time=last, **speed)
+        last = t
+    at_once = start.schedule_waypoints(poses, times, curr_time=0.1, last_waypoint_time=0.3, **speed)
+
+    assert max(pose_distance(a, b)[1] / 1.5 for a, b in zip(poses, poses[1:])) > 0.1
+    samples = np.linspace(0.1, at_once.times[-1] + 0.1, 400)
+    np.testing.assert_allclose(at_once(samples), one_by_one(samples), atol=1e-9)
+
+
+def test_consecutive_schedule_l_actions_are_scheduled_together_in_order():
+    module = ArmModule.__new__(ArmModule)
+    module.relaxed = False
+    calls = []
+    module._extract_pose_waypoint = lambda action: (np.zeros(6), action.params["t"])
+    module._schedule_pose_waypoints = lambda waypoints, t_now: calls.append([t for _, t in waypoints])
+    module._dispatch_action = lambda action, t_now: calls.append(action.action_type) or True
+
+    def schedule(t):
+        return ModuleAction(action_type=ActionType.SCHEDULE_L, params={"t": t})
+
+    module._dispatch_actions(
+        [schedule(1.0), schedule(2.0), ModuleAction(action_type=ActionType.STOP_L), schedule(3.0)], 0.0
+    )
+
+    assert calls == [[1.0, 2.0], ActionType.STOP_L, [3.0]]
+
+
+def test_a_relaxed_arm_takes_torque_where_it_lies_before_a_chunk_is_scheduled():
+    module = ArmModule.__new__(ArmModule)
+    module.relaxed = True
+    calls = []
+    module.enable_torque_holding = lambda: calls.append("hold")
+    module._extract_pose_waypoint = lambda action: (np.zeros(6), action.params["t"])
+    module._schedule_pose_waypoints = lambda waypoints, t_now: calls.append(len(waypoints))
+
+    module._dispatch_actions(
+        [ModuleAction(action_type=ActionType.SCHEDULE_L, params={"t": t}) for t in (1.0, 2.0)], 0.0
+    )
+
+    assert calls == ["hold", 2]
+    assert not module.relaxed
 
 
 class _StubBackend:
@@ -587,7 +645,7 @@ def test_a_late_schedule_l_does_not_preempt_an_exclusive_move_j():
     module.moveJ(target, speed=1.05, t_now=0.0)
     scheduled = []
     module._cancel_joint_motion = lambda: scheduled.append("cancelled")
-    module._schedule_pose_waypoint = lambda *a, **k: scheduled.append("scheduled")
+    module._schedule_pose_run = lambda *a, **k: scheduled.append("scheduled")
 
     module.scheduleL(np.zeros(6), time.time() + 0.5, t_now=0.1)
 
@@ -603,7 +661,7 @@ def test_schedule_l_takes_over_after_exclusive_move_arrives():
     end_t = float(module._joint_interp.times[-1])
     scheduled = []
     module._cancel_joint_motion = lambda: scheduled.append("cancelled")
-    module._schedule_pose_waypoint = lambda *a, **k: scheduled.append("scheduled")
+    module._schedule_pose_run = lambda *a, **k: scheduled.append("scheduled")
 
     module.scheduleL(np.zeros(6), time.time() + 0.5, t_now=end_t + 0.01)
 

@@ -44,6 +44,7 @@ from solarian.cli.commands._calibration import (
     returns_to_start,
     run_control_loop,
     save_module_field,
+    save_reply_transit,
     speed_limits_lifted,
 )
 from solarian.core.arm_module import ArmModule
@@ -472,11 +473,8 @@ def _run_action_latency(
 
 def _run_obs_latency(module: ArmModule) -> None:
     print("\n=== arm receive_latency (s) ===")
-    for bus in module.module_bus.component_bus_by_port.values():
-        joints = getattr(bus, "inner_bus", bus)
-        if hasattr(joints, "read_position_times"):
-            _run_sample_age(module, joints.read_position_times)
-            return
+    if save_reply_transit(module, list(module.read_joints())):
+        return
     durations = measure_read_latency(module.read_pose, _OBS_ITERATIONS)
     print(
         "This is a serial bus round trip plus forward kinematics, so expect "
@@ -484,42 +482,6 @@ def _run_obs_latency(module: ArmModule) -> None:
         "poll off a 500 Hz stream."
     )
     save_module_field(module, "receive_latency", round(report_read_latency(durations), 6))
-
-
-def _run_sample_age(
-    module: ArmModule, read_position_times: Callable[[list[str]], dict[str, float]]
-) -> None:
-    """Measure how old a joint reading is when the module stamps it.
-
-    For a bus that answers reads from replies to the commands it sends, the
-    read itself is fast and its value up to a tick old, so this times the
-    reading rather than the read. It ticks the control loop as the module does
-    in service, reading right after each step as ``update_observations`` does.
-    """
-    names = list(module.read_joints())
-
-    def sample_age() -> float:
-        # Arrival times are time.monotonic() from the bus, possibly in its own
-        # process, which shares this clock.
-        arrived = read_position_times(names)
-        return time.monotonic() - float(np.mean(list(arrived.values())))
-
-    _, age = run_control_loop(
-        module, _OBS_ITERATIONS / max(float(module.frequency), 1.0), record=sample_age
-    )
-    if age.size == 0:
-        print("No readings taken.")
-        return
-    print(
-        f"\nJoint reading age over {age.size} ticks: mean {age.mean() * 1e3:.3f} ms, "
-        f"std {age.std() * 1e3:.3f} ms, p95 {np.percentile(age, 95) * 1e3:.3f} ms"
-    )
-    print(
-        "The bus answers reads from the motors' replies to its commands, so a "
-        "reading is as old as the last reply — up to a control tick — however "
-        "fast the read returns."
-    )
-    save_module_field(module, "receive_latency", round(float(age.mean()), 6))
 
 
 @CommandRegistry.register("calibrate-arm", "robot")
@@ -539,8 +501,8 @@ class CalibrateArmCommand(BaseCommand):
       action  the arm follows a Cartesian sinusoid on one axis and the measured
               pose is cross-correlated against the command -> action_latency
       obs     repeated pose reads are timed -> receive_latency; on a bus that
-              answers reads from cached replies (Robstride), the age of the
-              reading is measured instead, with the control loop ticking
+              stamps each reply with its arrival (Robstride), half a position
+              request's round trip instead, since each read measures the rest
 
     Each result is written to conf/<module>.yaml as it is measured. A ramp
     climbs to 4x the configured speed; if the arm keeps up all the way, that is

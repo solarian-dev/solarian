@@ -54,6 +54,12 @@ class ActionType:
     STOP_L = 19
     #: Stop configuration-space motion and hold the commanded target.
     STOP_J = 20
+    #: One row for the open episode's ``trace/<stream>.parquet``, from a skill
+    #: running off the robot. ``data`` is ``{"stream", "row"}``.
+    TRACE = 21
+    #: Cut torque, so a module parked where it rests stops heating its
+    #: motors. Its next motion command takes torque again where it lies.
+    RELAX = 22
     CUSTOM_START = 100
 
     def __init__(self, value: int = 0):

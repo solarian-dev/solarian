@@ -101,7 +101,7 @@ class SimViewer(Process):
 
     # -- RPC to the world server ---------------------------------------
     def _rpc(self, method: str, *args):
-        self._conn.send((method, args, {}))
+        self._conn.send((method, args, {}, True))
         result, error = self._conn.recv()
         if error is not None:
             raise error

@@ -17,6 +17,7 @@ control loop, which is what keeps sim and real transparent.
 
 from __future__ import annotations
 
+import functools
 import math
 import threading
 import time
@@ -27,6 +28,7 @@ from typing import Any, Dict
 
 import numpy as np
 
+from solarian.core.bus_server import serve_request
 from solarian.sim.configs import SceneConfig
 
 import logging
@@ -337,6 +339,12 @@ class MujocoWorldServer(Process):
                         else raw
                     )
         return out
+
+    def read_sampled(
+        self, module: str, data_type, component_names: list[str], normalize: bool = True
+    ) -> tuple[Dict[str, Any], Dict[str, float]]:
+        """:meth:`read`: the simulation samples on every read, so no earlier times."""
+        return self.read(module, data_type, component_names, normalize=normalize), {}
 
     def write(self, module: str, values: Dict[str, Any], normalize: bool = True, snap: bool = False):
         from solarian.core.data import PosData, SpeedData
@@ -846,6 +854,7 @@ class MujocoWorldServer(Process):
 
             handlers = {
                 "read": self.read,
+                "read_sampled": self.read_sampled,
                 "write": self.write,
                 "configure": self.configure,
                 "enable_torque": self.enable_torque,
@@ -874,6 +883,7 @@ class MujocoWorldServer(Process):
                 for key, conn in self._server_conns.items()
             }
             conn_list = list(self._server_conns.values())
+            failed: Dict[Connection, Exception] = {}
             while True:
                 try:
                     ready = conn_wait(conn_list, timeout=1.0)
@@ -882,7 +892,7 @@ class MujocoWorldServer(Process):
 
                 for conn in ready:
                     try:
-                        method, args, kwargs = conn.recv()
+                        method, args, kwargs, reply = conn.recv()
                     except (EOFError, OSError):
                         conn_list = [c for c in conn_list if c is not conn]
                         continue
@@ -890,18 +900,13 @@ class MujocoWorldServer(Process):
                     if method == _SHUTDOWN_SENTINEL:
                         return
 
-                    module = conn_to_module.get(conn, "")
-                    handler = handlers.get(method)
-                    try:
+                    def resolve(method: str, module: str = conn_to_module.get(conn, "")):
+                        handler = handlers.get(method)
                         if handler is None:
                             raise AttributeError(f"MujocoWorldServer has no operation '{method}'")
-                        result = handler(module, *args, **kwargs)
-                        conn.send((result, None))
-                    except Exception as exc:  # noqa: BLE001 - forward to caller
-                        try:
-                            conn.send((None, exc))
-                        except Exception:
-                            conn.send((None, RuntimeError(str(exc))))
+                        return functools.partial(handler, module)
+
+                    serve_request(conn, resolve, method, args, kwargs, reply, failed)
 
                 if not conn_list:
                     break

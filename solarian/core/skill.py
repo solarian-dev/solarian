@@ -59,6 +59,41 @@ def written_modules(params: Mapping[str, Any]) -> set[str]:
     return {params[key] for key in _WRITER_KEYS if isinstance(params.get(key), str)}
 
 
+def _plain(value: Any) -> Any:
+    """``value`` as builtins, so a trace row survives a pickle and the wire."""
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def drain_traces(skill: "Skill") -> list[tuple[str, dict]]:
+    """Every ``(stream, row)`` *skill* traced since the last drain, oldest first."""
+    if skill.trace_outbox is None:
+        return []
+    rows = []
+    while True:
+        try:
+            rows.append(skill.trace_outbox.get_nowait())
+        except Exception:  # noqa: BLE001 - an empty outbox is the normal case
+            return rows
+
+
+def trace_actions(skill: "Skill") -> list["Action"]:
+    """What *skill* traced, as ``TRACE`` actions for a robot across the link."""
+    from solarian.core.action import Action, ActionType
+
+    return [
+        Action(action_type=ActionType.TRACE, data={"stream": stream, "row": row})
+        for stream, row in drain_traces(skill)
+    ]
+
+
 def refuse_disabled_modules(skill: "Skill", disabled: set[str]) -> None:
     """Raise when ``skill`` writes a module this run leaves out (``enabled: false``)."""
     from solarian.utils.configs import ConfigError
@@ -294,6 +329,9 @@ class Skill(ABC):
         #: What happened since the previous step, oldest first. Refreshed by
         #: :meth:`step`, so it is this tick's batch for the whole step.
         self.events: list = []
+        #: Where :meth:`trace` posts rows; the host drains it into the robot's
+        #: recorder. ``None`` for a skill no host started, which traces nothing.
+        self.trace_outbox = None
         self.skills_status_buffer = skills_status_buffer
         self.frequency = frequency
         self.params = dict(params or {})
@@ -376,6 +414,21 @@ class Skill(ABC):
         if queue is None:
             raise KeyError(f"Unknown action queue for module {module_name!r}")
         queue.put(action)
+
+    def trace(self, stream: str, **row: Any) -> None:
+        """Add one row to the recording episode's ``trace/<stream>.parquet``.
+
+        For what this skill decided and why, which no module observes: a
+        policy's whole predicted chunk, its timings, what it dropped. Values
+        are numbers, strings or (nested) lists of them; arrays are converted.
+        A row traced while nothing records is dropped by the robot.
+        """
+        if self.trace_outbox is None:
+            return
+        try:
+            self.trace_outbox.put_nowait((stream, {k: _plain(v) for k, v in row.items()}))
+        except Exception:  # noqa: BLE001 - a full outbox loses a row, never a step
+            logger.debug("Skill '%s' dropped a %s trace row", self.skill_name, stream)
 
     def put_skill_status(self, status: SkillStatus) -> None:
         """

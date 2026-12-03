@@ -241,7 +241,7 @@ solarian calibrate-gripper      # mode 1 (all), or mode 4 for this alone
 
 There is no cross-correlation to run here, and no external reference to correlate against. `update_observations` stamps `synced_time()` *after* the read returns, so the reading it stamps was physically true roughly one read-duration earlier. The obs mode times a few hundred reads and reports the mean. It is the only mode that commands no motion.
 
-That holds while a read is a bus transaction. A Robstride bus answers reads from the feedback each motor sends back for the command it was just given, so a read returns in a fraction of a millisecond with a value up to a control tick old. Timing it would report the cache, not the reading. On such a bus, which exposes `read_position_times`, the obs mode ticks the control loop as the module does in service and measures the reading's age at the stamp instead: about half a tick to a tick.
+That holds while a read is a bus transaction. A Robstride bus answers reads from the feedback each motor sends back for the command it was just given, so a read returns in a fraction of a millisecond with a value up to a control tick old, and how old varies from joint to joint and tick to tick. Timing the read would report the cache, not the reading. Such a bus reports when each value arrived instead, and `update_observations` stamps every joint with that arrival, and the Cartesian pose with the mean of its joints'. What no read can see is the reply's trip from the motor to the host, so there `receive_latency` is only that: the obs mode, on a bus that exposes `reply_round_trip`, asks each motor for its position one at a time and writes half the median round trip, about a millisecond on the CH340 adapter.
 
 Expect single-digit milliseconds for a Feetech serial round trip. UMI's `0.000124` is not a comparable number: their UR5 pulls the latest sample off a 500 Hz RTDE stream, so their "read" is a memory access, not a bus transaction.
 
@@ -301,6 +301,43 @@ age = self.capture_latency + (0.0 if measured is None else measured)
 ```
 
 Treating them as alternatives instead silently discards whichever part the surviving term did not measure. Because `calibrate-camera-latency` reads the stamp the module publishes rather than the raw clock, what it measures is the error left in that stamp — so it corrects `receive_latency` rather than replacing it, and a correctly set constant measures zero.
+
+## Keeping the control loop on time
+
+Every number on this page assumes the module ticks at its `frequency`. On a Raspberry Pi running two arms, two cameras and their previews, it often doesn't: a tick that starts late reads late and writes late, and the delay it adds isn't constant, so `action_latency` can't absorb it. [`analyze-policy`](/docs/commands#analyze-policy)'s tracking stage reports these as late ticks. Two host settings remove most of them.
+
+**The CPU governor.** The default `ondemand` governor lowers the clock between ticks, and each tick then runs slowly while it ramps back up. `performance` keeps the clock at full speed. The robot logs a warning at start when the governor is anything else. To set it at every boot:
+
+```ini {{ title: '/etc/systemd/system/cpu-performance.service' }}
+[Unit]
+Description=Hold the CPU at full speed for the control loop
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo performance | tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor'
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now cpu-performance.service
+```
+
+**The module's priority.** `nice` runs a module's process, and the bus server on its port, ahead of everything else on the host, such as the camera previews. Lower is earlier, from -20 to 19:
+
+```yaml {{ title: 'conf/modules/left_arm.yaml' }}
+frequency: 90
+nice: -10
+```
+
+A user can only set a negative niceness if the system allows it. Without permission, the module runs at normal priority and logs the line to add. Allow it once, then log in again:
+
+```text {{ title: '/etc/security/limits.d/solarian.conf' }}
+raul - nice -10
+```
+
+Here `raul` is the user that runs `solarian run-robot`.
 
 ## Verifying the result
 

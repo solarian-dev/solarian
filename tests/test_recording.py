@@ -402,6 +402,81 @@ def _record_one_episode(session, sink, obs_cls, action_cls, clock, *, n_rows=20)
     return session.end_episode()
 
 
+def test_an_episode_keeps_module_and_skill_traces(recorder, schema_classes, clock):
+    from solarian.core.recording.archive import Session
+
+    session, sink = recorder
+    session.note_trace_row("policy", {"t": 0.0, "arm_n": 3})
+    session.start_episode()
+    session.note_trace_rows("arm", ["t", "cmd.x"], np.array([[1.0, 0.1], [2.0, 0.2]]))
+    session.note_trace_rows("arm", ["t", "cmd.x"], np.array([[3.0, 0.3]]))
+    session.note_trace_row("policy", {"t": 1.0, "arm_n": 4, "sent": [[0.1, 0.2], [0.3, 0.4]]})
+    session.note_trace_row("policy", {"t": 2.0, "arm_n": 5, "predict_ms": 80.5})
+    meta = session.end_episode()
+
+    assert meta.traces == ["arm", "policy"]
+    archive = Session(session.paths.root)
+    assert archive.traces(0) == ["arm", "policy"]
+    arm = archive.read_trace(0, "arm").to_pydict()
+    assert arm == {"t": [1.0, 2.0, 3.0], "cmd.x": [0.1, 0.2, 0.3]}
+    policy = archive.read_trace(0, "policy").to_pydict()
+    assert policy["arm_n"] == [4, 5]
+    assert policy["sent"] == [[[0.1, 0.2], [0.3, 0.4]], None]
+    assert policy["predict_ms"] == [None, 80.5]
+    assert archive.read_trace(0, "gripper") is None
+
+
+def test_traces_outside_an_episode_are_dropped(recorder, schema_classes, clock):
+    session, sink = recorder
+    session.start_episode()
+    session.end_episode()
+    session.note_trace_rows("arm", ["t"], np.array([[1.0]]))
+    session.note_trace_row("policy", {"t": 1.0})
+    session.start_episode()
+    meta = session.end_episode()
+    assert meta.traces == []
+    assert not (session.paths.episode_dir(1) / "trace").exists()
+
+
+def test_a_trace_channel_crosses_shared_memory_in_order():
+    from solarian.core.recording.trace import TraceChannel
+
+    with SharedMemoryManager() as shm_manager:
+        channel = TraceChannel(shm_manager, ["t", "cmd"])
+        assert channel.drain().shape == (0, 2)
+        for i in range(5):
+            channel.put([float(i), 10.0 * i])
+        rows = channel.drain()
+        assert rows.tolist() == [[float(i), 10.0 * i] for i in range(5)]
+        assert channel.drain().shape == (0, 2)
+
+
+def test_a_skill_traces_plain_values_its_host_forwards():
+    import queue
+
+    from solarian.core.skill import Skill, drain_traces, trace_actions
+
+    class _Tracer(Skill):
+        def control_step(self, dt):
+            return None
+
+    skill = _Tracer.__new__(_Tracer)
+    skill.skill_name = "tracer"
+    skill.trace_outbox = None
+    skill.trace("policy", t=1.0)
+    assert drain_traces(skill) == []
+
+    skill.trace_outbox = queue.Queue()
+    skill.trace("policy", t=np.float64(1.5), sent=np.array([[1, 2], [3, 4]]), n=np.int64(2))
+    skill.trace("policy", t=2.5)
+    [action, second] = trace_actions(skill)
+    assert action.action_type == ActionType.TRACE
+    assert action.data == {"stream": "policy", "row": {"t": 1.5, "sent": [[1, 2], [3, 4]], "n": 2}}
+    assert type(action.data["row"]["t"]) is float
+    assert second.data["row"] == {"t": 2.5}
+    assert drain_traces(skill) == []
+
+
 def test_a_sealed_episode_has_a_table_a_video_and_a_ledger_line(
     recorder, schema_classes, clock
 ):
@@ -416,6 +491,24 @@ def test_a_sealed_episode_has_a_table_a_video_and_a_ledger_line(
     assert session.paths.video_path(0, "cam.image").is_file()
     assert [e["episode"] for e in read_manifest(session.paths)] == [0]
     assert meta.n_rows == 20
+
+
+def test_an_episode_encodes_only_the_cameras_it_names(recorder, schema_classes, clock):
+    session, sink = recorder
+    obs_cls, _ = schema_classes
+
+    session.start_episode(cameras=["wrist"])
+    assert not sink.accepting
+    for i in range(5):
+        t = clock["now"] = session._start_ts + i * 0.01
+        session.write_row(_observation(obs_cls, t=t, shoulder=float(i), with_image=True))
+    meta = session.end_episode()
+
+    assert meta.status == "ok" and meta.n_frames == {}
+    assert not session.paths.video_path(0, "cam.image").exists()
+    table = pq.read_table(session.paths.episode_dir(0) / "episode.parquet")
+    assert table.column("obs.arm.shoulder").to_pylist() == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert set(table.column("cam.cam.image.frame_index").to_pylist()) == {-1}
 
 
 def test_every_module_update_becomes_a_row(recorder, schema_classes, clock):
@@ -1283,7 +1376,7 @@ class _AffinityRobot(Robot):
         self._local_skills = {"cup": SimpleNamespace(pid=22)}
         self._bus_servers = [SimpleNamespace(pid=33)]
 
-    def _start(self, task=None, skill=None, min_index=None):
+    def _start(self, task=None, skill=None, min_index=None, cameras=None):
         self.recorder.is_recording = True
         return 0
 
@@ -1366,7 +1459,7 @@ class _SealRobot(Robot):
             end_episode=seal,
             drop_episode=seal,
             open_session=lambda name, dir_name=None: self.opened.append((name, dir_name)),
-            start_episode=lambda task=None, skill=None, min_index=None: 0,
+            start_episode=lambda task=None, skill=None, min_index=None, cameras=None: 0,
         )
         self.opened: list[tuple] = []
         self._seal_thread = None
@@ -1440,6 +1533,32 @@ def test_sealing_an_episode_does_not_block_the_control_loop():
 
         release.set()
         assert opened.wait(5.0), "the next take never opened"
+    finally:
+        release.set()
+        Robot._instance = None
+
+
+def test_a_repeated_stop_while_sealing_neither_waits_nor_seals_again():
+    """The controller re-sends a stop until the robot acknowledges it."""
+    release = threading.Event()
+    seals = []
+
+    def seal(*args, **kwargs):
+        seals.append(True)
+        release.wait(10.0)
+
+    Robot._instance = None
+    robot = _SealRobot(seal)
+    try:
+        robot.stop_recording(SimpleNamespace(data={"request": 1}), 0.0)
+        started_at = time.monotonic()
+        robot.stop_recording(SimpleNamespace(data={"request": 1}), 0.0)
+        returned_in = time.monotonic() - started_at
+
+        assert returned_in < 0.5, f"the repeat blocked for {returned_in:.2f}s"
+        release.set()
+        robot._await_seal()
+        assert seals == [True]
     finally:
         release.set()
         Robot._instance = None
@@ -1776,6 +1895,20 @@ def test_a_boundary_is_resent_until_the_robot_echoes_it():
 
     ctrl.robot_recording["request"] = ctrl._record_request_id
     assert ctrl._retry_record_request() is None
+
+
+def test_a_restarted_controller_is_not_answered_by_the_last_ones_echo():
+    """The robot still echoes the previous controller's last request."""
+    earlier = _RecordingCtrl()
+    earlier.start_recording()
+    earlier.stop_recording()
+    time.sleep(0.01)
+
+    ctrl = _RecordingCtrl()
+    ctrl.robot_recording["request"] = earlier._record_request_id
+    ctrl.start_recording()
+
+    assert ctrl._retry_record_request().action_type == ActionType.RECORD_START
 
 
 def test_a_newer_boundary_replaces_one_the_robot_never_answered():

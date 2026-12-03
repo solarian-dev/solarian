@@ -133,6 +133,17 @@ class CommandRegistry:
         command_cls = cls._commands.get(name)
         return command_cls.setup_modules if command_cls is not None else None
 
+
+def listed(value) -> list[str]:
+    """A list parameter, typed as Hydra's ``key=[a,b]`` or as one ``key=a``.
+
+    ``key=a,b`` never reaches a command: Hydra reads a bare comma as a sweep.
+    """
+    if isinstance(value, str):
+        return [value.strip()]
+    return [str(v).strip() for v in value]
+
+
 class BaseCommand(ABC):
     #: One line, listed by ``solarian --help`` and repeated at the top of this
     #: command's own help.

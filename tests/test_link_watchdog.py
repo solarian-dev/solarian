@@ -37,6 +37,7 @@ def module(name: str, *, link_lost: SafeState = SafeState.HOLD) -> ActuatorModul
     instance.cfg = ModuleConfig(frequency=30.0, link_lost=link_lost)
     instance.interp = None
     instance.last_waypoint_time = 0.0
+    instance.relaxed = False
     instance._register_action_handlers()
     return instance
 
@@ -188,3 +189,53 @@ def test_relax_cuts_torque_and_drops_the_trajectory(moving_gripper):
     # Dropped, so re-enabling torque re-seeds from the measured pose rather
     # than snapping back to where the arm was before it went limp.
     assert moving_gripper.interp is None
+
+
+def test_a_relaxed_module_takes_torque_on_its_next_motion_command_only(moving_gripper):
+    log = []
+    moving_gripper.disable_torque = lambda: log.append("off")
+    moving_gripper.enable_torque = lambda: log.append("on")
+    moving_gripper._move = lambda action, t_now: log.append("move") or True
+    moving_gripper.action_handlers[int(ActionType.MOVE_J)] = "_move"
+
+    moving_gripper._dispatch_action(ModuleAction(ActionType.RELAX), t_now=0.25)
+    assert moving_gripper.relaxed and moving_gripper.interp is None
+    moving_gripper._dispatch_action(ModuleAction(ActionType.CANCEL_TRAJECTORY), t_now=0.3)
+    moving_gripper._dispatch_action(ModuleAction(ActionType.MOVE_J), t_now=0.4)
+    moving_gripper._dispatch_action(ModuleAction(ActionType.MOVE_J), t_now=0.5)
+
+    assert log == ["off", "on", "move", "move"]
+    assert not moving_gripper.relaxed
+
+
+def test_a_relaxed_module_keeps_reading_but_drives_nothing_until_energised():
+    gripper = module("gripper")
+    gripper.action_queue = None
+    gripper.trace_channel = None
+    log = []
+    gripper.update_observations = lambda: log.append("read")
+    gripper.control_step = lambda: log.append("drive")
+    gripper.disable_torque = lambda: None
+    gripper.enable_torque = lambda: None
+
+    gripper._handle_relax(ModuleAction(ActionType.RELAX), time.monotonic())
+    gripper.worker_tick()
+    gripper.energise()
+    gripper.worker_tick()
+
+    assert log == ["read", "read", "drive"]
+
+
+@pytest.mark.parametrize("start_relaxed", [True, False])
+def test_a_module_set_to_start_relaxed_cuts_torque_once_set_up(start_relaxed):
+    gripper = module("gripper")
+    gripper.cfg.start_relaxed = start_relaxed
+    gripper.actuators = {}
+    log = []
+    gripper.initialize = lambda: log.append("initialize")
+    gripper.disable_torque = lambda: log.append("off")
+
+    gripper.initialize_hardware()
+
+    assert log == (["initialize", "off"] if start_relaxed else ["initialize"])
+    assert gripper.relaxed is start_relaxed

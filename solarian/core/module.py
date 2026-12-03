@@ -23,7 +23,7 @@ from solarian.core.observation import Observation, ModuleObs
 from solarian.core.event import Event
 from solarian.core.execution import ExecutionMode, ExecutionPlace, WorkerExit
 from solarian.core.runner import Runner, make_runner
-from solarian.utils import setup_process_logging, get_log_queue
+from solarian.utils import setup_process_logging, get_log_queue, set_niceness
 from solarian.utils.shared_memory.shared_memory_queue import Empty
 from solarian.utils.shared_memory.action_queue import ModuleActionQueue
 from solarian.utils.shared_memory.observation_buffer import ObservationBuffer
@@ -178,6 +178,10 @@ class Module(ABC):
         # Class-level declarations (``right_arm = Arm1Module()``) are
         # placeholders resolved later against the module YAML.
         self._runner: Runner | None = None
+        #: Torque cut by ``RELAX``, so :meth:`control_step` is skipped: writing
+        #: targets to limp motors only costs bus time, and the next motion
+        #: command starts from where the module lies then.
+        self.relaxed = False
 
         if cfg is None:
             return
@@ -205,6 +209,13 @@ class Module(ABC):
         #: Whether this run's initialize() already wrote the actuators'
         #: motor_params; see :meth:`initialize_hardware`.
         self.motor_params_applied = False
+        #: Where each tick's :meth:`trace_values` go. Set by the robot before
+        #: the module starts, when it records traces and the module declares
+        #: :meth:`trace_columns`; ``None`` otherwise.
+        self.trace_channel = None
+        #: How long (ms) the last tick spent draining actions, in
+        #: :meth:`control_step` and in :meth:`update_observations`.
+        self.tick_ms = (float("nan"), float("nan"), float("nan"))
 
         self.launch_timeout = self.cfg.launch_timeout
         self.frequency = self.cfg.frequency
@@ -816,16 +827,20 @@ class Module(ABC):
                     continue
             sensor_names = [sensor_name for _, sensor_name, _ in field_list]
             sensor_data = self.read_sensors(data_class, sensor_names)
+            sample_times = self.module_bus.sample_times
             readings = {}
             for field_name, sensor_name, _ in field_list:
                 # A bus that reports its own capture time wins: an archived
                 # frame and the observation of it have to name the same
                 # instant, or the episode table points at the wrong frame.
-                sensor_data[sensor_name]['timestamp'] = (
-                    self.module_bus.capture_timestamps.get(
-                        sensor_name, synced_time() - self.cfg.receive_latency
-                    )
-                )
+                stamp = self.module_bus.capture_timestamps.get(sensor_name)
+                if stamp is None:
+                    stamp = synced_time() - self.cfg.receive_latency
+                    if sensor_name in sample_times:
+                        # A reply that came in earlier is as old as it is,
+                        # not as old as the read that returned it.
+                        stamp -= time.monotonic() - sample_times[sensor_name]
+                sensor_data[sensor_name]['timestamp'] = stamp
                 readings[field_name] = sensor_data[sensor_name]
             data.update(readings)
             if period is not None:
@@ -914,6 +929,13 @@ class Module(ABC):
                     self.action_handlers[int(getattr(value, "_handles_action"))] = attr_name
 
     # ========= action dispatch system ============
+    def _dispatch_actions(self, actions: list, t_now: float) -> bool:
+        """Dispatch one tick's drained actions in order; the last one's result."""
+        keep_running = True
+        for action in actions:
+            keep_running = self._dispatch_action(action, t_now)
+        return keep_running
+
     def _dispatch_action(self, action: ModuleAction, t_now: float) -> bool:
         """
         Dispatch an action to its registered handler.
@@ -954,8 +976,8 @@ class Module(ABC):
 
     @abstractmethod
     def control_step(self):
-        """Drive the module's outputs once, between action drain and observation
-        publish.
+        """Drive the module's outputs once, after the action drain and the
+        observation publish.
 
         Called every iteration at ``self.frequency`` Hz. Sensor-only modules
         (cameras) have nothing to drive and implement this as a no-op;
@@ -982,6 +1004,8 @@ class Module(ABC):
             setup_process_logging(
                 logger_name=None, log_queue=self._log_queue, install_fallback=False
             )
+            if self.cfg is not None and self.cfg.nice:
+                set_niceness(self.cfg.nice, f"Module {self.name}")
 
         logger.info(f"Starting module {self.name}")
         self._register_action_handlers()
@@ -1027,12 +1051,13 @@ class Module(ABC):
         self.reset()
 
     def worker_tick(self) -> bool:
-        """One control iteration: drain actions, drive outputs, publish state.
+        """One control iteration: drain actions, publish state, drive outputs.
 
         Returns:
             False when a STOP action asked the module to shut down.
         """
         t_now = time.monotonic()
+        started = time.perf_counter()
 
         # Drain actions first so control_step() sees the latest target
         keep_running = True
@@ -1041,15 +1066,40 @@ class Module(ABC):
             # or a leader arm on the controller is never sent actions.
             if self.action_queue is not None and not self.action_queue.empty():
                 actions = self._coalesce_actions(self.action_queue.get_all())
-                for action in actions:
-                    keep_running = self._dispatch_action(action, t_now)
+                keep_running = self._dispatch_actions(actions, t_now)
         except Empty:
             pass
 
-        self.control_step()
-
+        drained = time.perf_counter()
+        # Read before writing: a bus server sends a posted write while this
+        # process sleeps until its next tick, and a read queued behind the
+        # write would wait for it to reach every motor.
         self.update_observations()
+        observed = time.perf_counter()
+        if not self.relaxed:
+            self.control_step()
+        stepped = time.perf_counter()
+        self.tick_ms = (
+            (drained - started) * 1000.0,
+            (stepped - observed) * 1000.0,
+            (observed - drained) * 1000.0,
+        )
+        if self.trace_channel is not None:
+            self.trace_channel.put(self.trace_values())
         return keep_running
+
+    def trace_columns(self) -> list[str]:
+        """Names of the per-tick trace row, or none for a module that traces nothing.
+
+        A trace row is what this tick commanded, which the observations do not
+        carry: a robot recording with ``recording.trace`` stores the rows in
+        each episode's ``trace/<module>.parquet``.
+        """
+        return []
+
+    def trace_values(self) -> list[float]:
+        """This tick's row, in :meth:`trace_columns` order; NaN for an unset value."""
+        return []
 
     def worker_teardown(self, exit_reason: WorkerExit) -> None:
         # The parent drops the bus before the fork. The handle opened in

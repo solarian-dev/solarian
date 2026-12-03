@@ -131,8 +131,12 @@ class SessionRecorder:
             for module, fields in self.schema.act_fields
         }
         self._cameras_by_module: dict[str, dict] = {}
+        self._camera_modules: dict[str, str] = {}
         for camera in self.schema.cameras:
             self._cameras_by_module.setdefault(camera.module, {})[camera.field] = camera
+            self._camera_modules[camera.name] = camera.module
+        #: The encoders the open episode started, by camera name.
+        self._episode_writers: dict[str, VideoWriter] = {}
 
         self._arrow_schema = pa.schema(
             [(c.name, _ARROW_BY_DTYPE[c.dtype]) for c in self.schema.columns]
@@ -155,6 +159,10 @@ class SessionRecorder:
         self._total_rows = 0
         self._stats: dict[str, dict] = {}
         self._module_updates: dict[str, int] = {}
+        #: The open episode's trace rows, per stream. A module's come as float
+        #: blocks under fixed columns; a skill's as dicts, columns its choice.
+        self._trace_blocks: dict[str, tuple[list[str], list[np.ndarray]]] = {}
+        self._trace_rows: dict[str, list[dict]] = {}
 
         self._session: str | None = session
         self._dir_name: str | None = None
@@ -255,6 +263,7 @@ class SessionRecorder:
         skill: str | None = None,
         index: int | None = None,
         min_index: int | None = None,
+        cameras: list[str] | None = None,
     ) -> int:
         """Open an episode and hand every encoder the same grid origin.
 
@@ -264,6 +273,10 @@ class SessionRecorder:
             min_index: The other side's next free index in this session. A
                 take only one side recorded leaves the other side's counter
                 behind, and the two must not reuse an index for different takes.
+            cameras: Camera modules whose video this episode encodes; ``None``
+                for all. Encoding shares the robot host with the control loop,
+                so a take that only needs some views leaves the rest out; their
+                frame columns stay unset.
         """
         if self._recording:
             logger.warning("Episode %d is already recording", self._episode_index)
@@ -289,13 +302,20 @@ class SessionRecorder:
         self._total_rows = 0
         self._stats = {}
         self._module_updates = {}
+        self._trace_blocks = {}
+        self._trace_rows = {}
         self._start_ts = synced_time()
         self._writer = pq.ParquetWriter(
             self.paths.episode_dir(index) / TABLE_FILE,
             self._arrow_schema,
             compression="zstd",
         )
-        for name, writer in self.writers.items():
+        self._episode_writers = {
+            name: writer
+            for name, writer in self.writers.items()
+            if cameras is None or self._camera_modules.get(name) in cameras
+        }
+        for name, writer in self._episode_writers.items():
             writer.start_episode(
                 str(self.paths.video_path(index, name)), self._start_ts
             )
@@ -374,15 +394,18 @@ class SessionRecorder:
             total_rows = self._total_rows
             module_updates = dict(self._module_updates)
             stats = self._stats
+            trace_blocks, self._trace_blocks = self._trace_blocks, {}
+            trace_rows, self._trace_rows = self._trace_rows, {}
 
         end_ts = synced_time()
         self._writer.close()
         self._writer = None
+        traces = self._write_traces(trace_blocks, trace_rows)
 
         n_frames: dict[str, int] = {}
         coverage: dict[str, float] = {}
         dropped: dict[str, int] = {}
-        for name, writer in self.writers.items():
+        for name, writer in self._episode_writers.items():
             video = writer.end_episode(end_ts)
             if video is None or not video.complete:
                 # Nothing to report means nothing to trust: the mp4 is short or
@@ -425,7 +448,55 @@ class SessionRecorder:
                 for module, count in module_updates.items()
             },
             stats=stats,
+            traces=traces,
         )
+
+    def _write_traces(
+        self,
+        blocks: dict[str, tuple[list[str], list[np.ndarray]]],
+        rows: dict[str, list[dict]],
+    ) -> list[str]:
+        """Write each stream to ``trace/<stream>.parquet``; return the streams written.
+
+        A stream that fails to write is logged and left out: a trace is a
+        diagnostic, and losing one must not cost the episode.
+        """
+        tables: dict[str, pa.Table] = {}
+        for stream, (columns, parts) in blocks.items():
+            data = np.concatenate(parts)
+            tables[stream] = pa.table({c: data[:, i] for i, c in enumerate(columns)})
+        for stream, items in rows.items():
+            names = list(dict.fromkeys(k for row in items for k in row))
+            try:
+                tables[stream] = pa.table({k: [row.get(k) for row in items] for k in names})
+            except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+                logger.warning("Not writing trace %r: %s", stream, exc)
+
+        written = []
+        for stream, table in tables.items():
+            path = self.paths.trace_path(self._episode_index, stream)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(table, path, compression="zstd")
+            except OSError as exc:
+                logger.warning("Not writing trace %r: %s", stream, exc)
+                continue
+            written.append(stream)
+        return sorted(written)
+
+    def note_trace_rows(self, stream: str, columns: list[str], rows: np.ndarray) -> None:
+        """Keep a module's per-tick rows (``rows`` is ``(n, len(columns))``) for this episode."""
+        with self._lock:
+            if not self._recording:
+                return
+            self._trace_blocks.setdefault(stream, (list(columns), []))[1].append(rows)
+
+    def note_trace_row(self, stream: str, row: dict) -> None:
+        """Keep one row a skill traced, for this episode."""
+        with self._lock:
+            if not self._recording:
+                return
+            self._trace_rows.setdefault(stream, []).append(row)
 
     # -- row assembly --------------------------------------------------------
 
@@ -516,6 +587,8 @@ class SessionRecorder:
                     latest_ts = max(latest_ts, data.timestamp)
                     camera = cameras.get(field_name)
                     if camera is not None:
+                        if camera.name not in self._episode_writers:
+                            continue
                         # The encoder derived the same index from the same
                         # stamp, so no message has to carry it across.
                         self._latest[camera.capture_ts_column] = data.timestamp

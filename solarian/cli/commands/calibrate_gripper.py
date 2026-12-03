@@ -44,6 +44,7 @@ from solarian.cli.commands._calibration import (
     report_read_latency,
     run_control_loop,
     save_module_field,
+    save_reply_transit,
     speed_limits_lifted,
 )
 from solarian.core.gripper_module import APERTURE_UNIT, GripperModule
@@ -251,8 +252,10 @@ def _run_action_latency(
 
 
 def _run_obs_latency(module: GripperModule) -> None:
-    durations = measure_read_latency(module.read_aperture, _OBS_ITERATIONS)
     print("\n=== gripper receive_latency (s) ===")
+    if save_reply_transit(module, list(module.actuators)):
+        return
+    durations = measure_read_latency(module.read_aperture, _OBS_ITERATIONS)
     save_module_field(module, "receive_latency", round(report_read_latency(durations), 6))
 
 
@@ -268,7 +271,9 @@ class CalibrateGripperCommand(BaseCommand):
               -> max_speed
       action  the jaws follow an aperture sinusoid and the measured aperture is
               cross-correlated against the command -> action_latency
-      obs     repeated aperture reads are timed -> receive_latency
+      obs     repeated aperture reads are timed -> receive_latency; on a bus
+              that stamps each reply with its arrival (Robstride), half a
+              position request's round trip instead
 
     Each result is written to conf/<module>.yaml as it is measured. The ramp
     climbs until the jaws fall behind, so the configured max_speed is only where

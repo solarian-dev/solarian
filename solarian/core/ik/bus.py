@@ -87,11 +87,17 @@ class IKActuatorBus(ActuatorBus):
         self._last_q_cmd: np.ndarray | None = None
         self._joint_limit_binding = False
         self._q_measured: np.ndarray | None = None
+        self._q_measured_times: np.ndarray | None = None
         self._q_measured_at = float("-inf")
         # The target the last solve converged on and its joints; a tick that
         # asks for the same pose again (a hold) reuses them.
         self._solved_target: np.ndarray | None = None
         self._solved_q: np.ndarray | None = None
+        # How long (ms) the last pose read, IK solve and joint write took; the
+        # solve is 0 on a tick that reused the last one.
+        self.read_ms = float("nan")
+        self.solve_ms = float("nan")
+        self.write_ms = float("nan")
         self.joint_components = dict(joint_components)
         self.cartesian_components = dict(cartesian_components)
         super().__init__(
@@ -124,6 +130,28 @@ class IKActuatorBus(ActuatorBus):
         self.ik_pos_tol = 1e-4  # metres
         self.ik_ori_tol = 1e-3  # radians
         self.ik_step_tol = 1e-5  # radians, well under any joint's command resolution
+
+    # -- what the last tick did, for traces -------------------------------
+    @property
+    def last_joint_command(self) -> np.ndarray | None:
+        """The IK joints (rad) last written, after the joint speed limit."""
+        return self._last_q_cmd
+
+    @property
+    def measured_joints(self) -> np.ndarray | None:
+        """The IK joints (rad) as last read."""
+        return self._q_measured
+
+    @property
+    def measured_joint_times(self) -> np.ndarray | None:
+        """``time.monotonic()`` each of :attr:`measured_joints` arrived at;
+        NaN where the bus does not report it."""
+        return self._q_measured_times
+
+    @property
+    def joint_speed_bound(self) -> bool:
+        """Whether ``max_joint_speed`` cut the last write short."""
+        return self._joint_limit_binding
 
     # -- connection (delegate to inner bus) --------------------------------
     @staticmethod
@@ -206,6 +234,10 @@ class IKActuatorBus(ActuatorBus):
         self._q_measured = np.array(
             [self._norm_to_rad(name, float(norm[name])) for name in self.ik_joint_names]
         )
+        times = self.inner_bus.sample_times
+        self._q_measured_times = np.array(
+            [times.get(name, float("nan")) for name in self.ik_joint_names]
+        )
         self._q_measured_at = time.monotonic()
         return self._q_measured
 
@@ -235,21 +267,36 @@ class IKActuatorBus(ActuatorBus):
         cart_names = [n for n in component_names if n in self.cartesian_components]
 
         result: Dict[str, Any] = {}
+        self.sample_times = {}
         if cart_names and issubclass(data_type, PosData):
             # One bus read serves both the joints asked for and the FK.
             shared = joint_names if normalize else []
             names = shared + [n for n in self.ik_joint_names if n not in shared]
+            started = time.perf_counter()
             norm = self.inner_bus.read(data_type, names, normalize=True)
+            self.read_ms = (time.perf_counter() - started) * 1000.0
+            times = dict(self.inner_bus.sample_times)
             result.update({n: norm[n] for n in shared})
             if len(shared) < len(joint_names):
                 result.update(self.inner_bus.read(data_type, joint_names, normalize=normalize))
             pose = self._fk(self._measure(norm))
             for name in cart_names:
                 result[name] = float(pose[self.cartesian_index[name]])
+            self.sample_times = {n: times[n] for n in joint_names if n in times}
+            ik_times = [times[n] for n in self.ik_joint_names if n in times]
+            if len(ik_times) == len(self.ik_joint_names):
+                # The pose is built from joints read at different instants;
+                # to first order it held at their mean.
+                pose_time = float(np.mean(ik_times))
+                self.sample_times.update({n: pose_time for n in cart_names})
             return result
 
         if joint_names:
+            started = time.perf_counter()
             result.update(self.inner_bus.read(data_type, joint_names, normalize=normalize))
+            self.sample_times = dict(self.inner_bus.sample_times)
+            if issubclass(data_type, PosData):
+                self.read_ms = (time.perf_counter() - started) * 1000.0
         # Only position (pose) reads are meaningful for Cartesian actuators.
         for name in cart_names:
             result[name] = 0.0
@@ -262,7 +309,9 @@ class IKActuatorBus(ActuatorBus):
         # Direct joint commands first; a Cartesian command then overrides the
         # IK-controlled arm joints for this tick.
         if joint_vals:
+            started = time.perf_counter()
             self.inner_bus.write(joint_vals, normalize=normalize)
+            self.write_ms = (time.perf_counter() - started) * 1000.0
             self._last_q_cmd = None
         if cart_vals:
             self._write_cartesian(cart_vals)
@@ -291,8 +340,11 @@ class IKActuatorBus(ActuatorBus):
             and np.array_equal(target, self._solved_target)
         ):
             q_next = self._solved_q
+            self.solve_ms = 0.0
         else:
+            started = time.perf_counter()
             q_next, converged = self._solve(seed, target, dt)
+            self.solve_ms = (time.perf_counter() - started) * 1000.0
             self._solved_target = target if converged else None
             self._solved_q = q_next
         q_next = self._limit_joint_step(q_now, q_next, dt)
@@ -301,7 +353,9 @@ class IKActuatorBus(ActuatorBus):
             name: PosData(value=self._rad_to_norm(name, float(rad)))
             for name, rad in zip(self.ik_joint_names, q_next)
         }
+        started = time.perf_counter()
         self.inner_bus.write(out, normalize=True)
+        self.write_ms = (time.perf_counter() - started) * 1000.0
 
         if _IK_DEBUG:
             self._debug_log(cart_vals, self._fk(q_now), target, q_now, q_next, dt)

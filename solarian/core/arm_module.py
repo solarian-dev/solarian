@@ -91,6 +91,14 @@ class ArmModule(ActuatorModule):
     # running ``__init__``. Instance writes in moveJ / servoL override them.
     _exclusive_move = False
     _logged_exclusive_block = False
+    #: Waypoints that replaced the unused tail of an earlier chunk, and how
+    #: many of those restarted the trajectory from the measured pose. Running
+    #: counts, so a trace can tell on which tick each happened.
+    replans = 0
+    reseeds = 0
+    #: The pose this tick's control_step wrote; ``None`` while a joint
+    #: trajectory drives the arm.
+    commanded_pose = None
 
     def __init__(
         self,
@@ -111,6 +119,7 @@ class ArmModule(ActuatorModule):
         # Set even for a schema-only instance (``cfg is None``), so readers
         # need no guard.
         self._cached_ik_backend = None
+        self._fk_backend = None
         self._joint_interp: JointTrajectoryInterpolator | None = None
         # Exclusive while the go-to interpolator still has future time. Leftover
         # SCHEDULE from a reaped policy must not abort it; a finished go-to
@@ -167,6 +176,30 @@ class ArmModule(ActuatorModule):
                 )
         self._cached_ik_backend = backend
         return backend
+
+    def forward_kinematics(self, q: np.ndarray) -> np.ndarray:
+        """``(n, 6)`` tool poses, in :meth:`read_pose`'s frame, for ``(n, joints)`` angles in rad.
+
+        Solved on a backend of its own: setting joints on the one IK drives
+        would move the running arm's solver state.
+        """
+        from solarian.core.ik.base import DifferentialIKBackend
+
+        if self._fk_backend is None:
+            spec = self.ik_backend
+            if isinstance(spec, DifferentialIKBackend):
+                raise NotImplementedError(
+                    f"Module '{self.name}'.ik_backend is a built backend, which "
+                    "cannot be copied; declare a spec with .build() (e.g. MinkIK)."
+                )
+            build = getattr(spec, "build", None)
+            self._fk_backend = build() if callable(build) else spec()
+        q = np.atleast_2d(np.asarray(q, dtype=np.float64))
+        out = np.empty((len(q), 6))
+        for i, qi in enumerate(q):
+            self._fk_backend.set_q(qi)
+            out[i] = self._fk_backend.get_pose()
+        return out
 
     def _ik_joint_names(self) -> list[str]:
         spec = getattr(self, "ik_backend", None)
@@ -323,16 +356,55 @@ class ArmModule(ActuatorModule):
     def scheduleL(self, pose, target_time_wall: float, t_now: float | None = None) -> None:
         """Queue a timestamped Cartesian waypoint."""
         t = float(t_now if t_now is not None else time.monotonic())
-        self._release_finished_exclusive_move(t)
+        self._schedule_pose_waypoints([(np.asarray(pose, dtype=np.float64), float(target_time_wall))], t)
+
+    def _schedule_pose_waypoints(self, waypoints: list[tuple[np.ndarray, float]], t_now: float) -> None:
+        """``scheduleL`` each ``(pose, target_time_wall)`` in turn."""
+        self._release_finished_exclusive_move(t_now)
         if self._exclusive_move:
             self._ignore_schedule_during_exclusive("SCHEDULE_L")
             return
         self._cancel_joint_motion()
-        self._schedule_pose_waypoint(
-            np.asarray(pose, dtype=np.float64),
-            float(target_time_wall),
-            t,
-        )
+        to_monotonic = time.monotonic() - synced_time()
+        poses: list[np.ndarray] = []
+        times: list[float] = []
+        for pose, target_time_wall in waypoints:
+            target_time = self._resolve_waypoint_time(to_monotonic + target_time_wall, t_now)
+            if target_time is None:
+                continue
+            if times and target_time <= times[-1]:
+                self._schedule_pose_run(poses, times, t_now)
+                poses, times = [], []
+            poses.append(pose)
+            times.append(target_time)
+        if times:
+            self._schedule_pose_run(poses, times, t_now)
+
+    def _dispatch_actions(self, actions: list, t_now: float) -> bool:
+        """As the base does, but consecutive ``SCHEDULE_L`` actions are scheduled together.
+
+        A policy chunk arrives as one ``SCHEDULE_L`` per waypoint, all drained
+        on one tick, and rebuilding the trajectory for each of them costs about
+        a millisecond apiece on a Raspberry Pi.
+        """
+        keep_running = True
+        waypoints: list[tuple[np.ndarray, float]] = []
+        for action in [*actions, None]:
+            waypoint = None
+            if action is not None and action.action_type == ActionType.SCHEDULE_L:
+                waypoint = self._extract_pose_waypoint(action)
+            if waypoint is not None:
+                waypoints.append(waypoint)
+                continue
+            if waypoints:
+                if self.relaxed:
+                    self.energise()
+                self._schedule_pose_waypoints(waypoints, t_now)
+                waypoints = []
+                keep_running = True
+            if action is not None:
+                keep_running = self._dispatch_action(action, t_now)
+        return keep_running
 
     def scheduleJ(self, q, target_time_wall: float, t_now: float | None = None) -> None:
         """Queue a timestamped joint waypoint (radians)."""
@@ -393,6 +465,10 @@ class ArmModule(ActuatorModule):
         self._cancel_joint_motion()
         self._exclusive_move = False
         return latched
+
+    def energise(self) -> None:
+        self.enable_torque_holding()
+        self.relaxed = False
 
     def joint_command_delta(self, reference) -> float:
         """How far the joints have moved from *reference*, wrapping circles."""
@@ -586,38 +662,31 @@ class ArmModule(ActuatorModule):
             kwargs["max_rot_speed"] = float(max_rot_speed)
         return kwargs
 
-    def _schedule_pose_waypoint(
-        self,
-        pose: np.ndarray,
-        target_time_wall: float,
-        t_now: float,
-    ) -> None:
+    def _schedule_pose_run(self, poses: list[np.ndarray], times: list[float], t_now: float) -> None:
+        """Schedule waypoints due at increasing future monotonic *times*."""
         self._ensure_pose_interpolator(t_now)
         assert self.interp is not None
-        pose = np.asarray(pose, dtype=np.float64)
-        target_time = self._resolve_waypoint_time(
-            time.monotonic() - synced_time() + float(target_time_wall),
-            t_now,
-        )
-        if target_time is None:
-            return
-        if target_time <= self.last_waypoint_time and self._fell_behind(t_now):
-            # Replacing the unused tail of a previous chunk. The trim in
-            # schedule_waypoint continues from the commanded pose, as UMI does;
-            # restarting from the measured one while the arm follows would step
-            # the command back by its tracking lag on every chunk. Only an arm
-            # that stopped following restarts from live FK, so the replan does
-            # not hop from a lookahead it never reached.
-            self.interp = None
-            self._ensure_pose_interpolator(t_now)
-        self.interp = self.interp.schedule_waypoint(
-            pose=pose,
-            time=target_time,
+        if times[0] <= self.last_waypoint_time:
+            self.replans += 1
+            if self._fell_behind(t_now):
+                # Replacing the unused tail of a previous chunk. The trim in
+                # schedule_waypoint continues from the commanded pose, as UMI
+                # does; restarting from the measured one while the arm follows
+                # would step the command back by its tracking lag on every
+                # chunk. Only an arm that stopped following restarts from live
+                # FK, so the replan does not hop from a lookahead it never
+                # reached.
+                self.reseeds += 1
+                self.interp = None
+                self._ensure_pose_interpolator(t_now)
+        self.interp = self.interp.schedule_waypoints(
+            poses,
+            times,
             curr_time=t_now,
             last_waypoint_time=self.last_waypoint_time,
             **self._pose_speed_kwargs(),
         )
-        self.last_waypoint_time = target_time
+        self.last_waypoint_time = times[-1]
 
     def _write_pose(self, pose: np.ndarray) -> None:
         names = self._cartesian_pose_names()
@@ -863,13 +932,85 @@ class ArmModule(ActuatorModule):
         """
         t = time.monotonic()
         self._release_finished_exclusive_move(t)
+        self.commanded_pose = None
         if self._joint_interp is not None:
             self._write_joints_rad(self._joint_interp(t))
             return
         if self._is_pose_interpolator() or self._cartesian_pose_names():
             self._ensure_pose_interpolator()
             if self.interp is not None:
-                self._write_pose(self.interp(t))
+                self.commanded_pose = self.interp(t)
+                self._write_pose(self.commanded_pose)
+
+    def rest_joints(self) -> dict[str, float] | None:
+        """Joint angles (rad) where this arm rests on its own stops with torque off.
+
+        ``tune-arm`` parks here before writing gains the motors only take
+        while disabled. ``None`` for an arm that falls when released: the
+        user holds it instead.
+        """
+        return None
+
+    def _ik_bus(self):
+        from solarian.core.ik.bus import IKActuatorBus
+
+        for bus in self.module_bus.component_bus_by_port.values():
+            if isinstance(bus, IKActuatorBus):
+                return bus
+        return None
+
+    def trace_columns(self) -> list[str]:
+        joints = self._ik_joint_names()
+        return [
+            "t",
+            *(f"cmd.{name}" for name in ("x", "y", "z", "rx", "ry", "rz")),
+            *(f"q_cmd.{name}" for name in joints),
+            *(f"q_meas.{name}" for name in joints),
+            *(f"q_meas_t.{name}" for name in joints),
+            "joint_speed_bound",
+            "replans",
+            "reseeds",
+            "drain_ms",
+            "step_ms",
+            "observe_ms",
+            "read_ms",
+            "solve_ms",
+            "write_ms",
+        ]
+
+    def trace_values(self) -> list[float]:
+        """Synced time, the pose commanded this tick, the joints IK wrote and read,
+        the synced time each read joint arrived, and where the tick's time went.
+
+        The pose is NaN while a joint trajectory drives the arm, and the joints
+        and bus times are NaN on a module with no Cartesian actuators. Arrival
+        times are NaN on a bus that does not report them.
+        """
+        n = len(self._ik_joint_names())
+        unset = [float("nan")] * n
+        pose = [float("nan")] * 6
+        if self.commanded_pose is not None:
+            pose = [float(v) for v in self.commanded_pose]
+        bus = self._ik_bus()
+        q_cmd = bus.last_joint_command if bus is not None else None
+        q_meas = bus.measured_joints if bus is not None else None
+        q_meas_mono = bus.measured_joint_times if bus is not None else None
+        now = synced_time()
+        q_meas_t = unset
+        if q_meas_mono is not None:
+            q_meas_t = (now - (time.monotonic() - q_meas_mono)).tolist()
+        return [
+            now,
+            *pose,
+            *(q_cmd.tolist() if q_cmd is not None else unset),
+            *(q_meas.tolist() if q_meas is not None else unset),
+            *q_meas_t,
+            float(bus.joint_speed_bound) if bus is not None else float("nan"),
+            float(self.replans),
+            float(self.reseeds),
+            *self.tick_ms,
+            *((bus.read_ms, bus.solve_ms, bus.write_ms) if bus is not None else [float("nan")] * 3),
+        ]
 
     @action_handler(ActionType.HOLD_SAFE)
     def _handle_hold_safe(self, action: ModuleAction, t_now: float) -> bool:
@@ -880,6 +1021,13 @@ class ArmModule(ActuatorModule):
             else:
                 self._joint_interp = self._joint_interp.trim(t_now, t_now)
         return super()._handle_hold_safe(action, t_now)
+
+    @action_handler(ActionType.RELAX)
+    def _handle_relax(self, action: ModuleAction, t_now: float) -> bool:
+        self._cancel_joint_motion()
+        self._exclusive_move = False
+        self.commanded_pose = None
+        return super()._handle_relax(action, t_now)
 
     @action_handler(ActionType.CANCEL_TRAJECTORY)
     def _handle_cancel_trajectory(self, action: ModuleAction, t_now: float) -> bool:

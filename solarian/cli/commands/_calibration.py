@@ -226,9 +226,10 @@ def run_control_loop(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Tick ``module.control_step()`` at ``module.frequency`` for *duration*.
 
-    When *record* is given, samples it after every step and returns the
-    ``(wall_time, value)`` series. Sample times are ``time.time()`` because they
-    are compared against wall-clock waypoint timestamps.
+    When *record* is given, samples it before every step, where a module's
+    tick publishes its observations, and returns the ``(wall_time, value)``
+    series. Sample times are ``time.time()`` because they are compared against
+    wall-clock waypoint timestamps.
     """
     freq = max(float(module.frequency), 1.0)
     dt = 1.0 / freq
@@ -238,10 +239,10 @@ def run_control_loop(
     actual_t: list[float] = []
     actual_x: list[float] = []
     while time.monotonic() < t_end:
-        module.control_step()
         if record is not None:
             actual_t.append(time.time())
             actual_x.append(record())
+        module.control_step()
         iter_idx += 1
         precise_wait(t_end=t_start + dt * iter_idx, time_func=time.monotonic)
     return np.asarray(actual_t), np.asarray(actual_x)
@@ -394,6 +395,29 @@ def measure_read_latency(
         read()
         durations[i] = time.perf_counter() - t0
     return durations
+
+
+def save_reply_transit(module: Module, component_names: list[str]) -> bool:
+    """Write half a position request's round trip as ``receive_latency``.
+
+    For a bus that answers reads from replies that came in earlier and stamps
+    each with its arrival, so the observation already carries its age since.
+    What no read sees is the reply's trip from the motor: half the round trip
+    is the estimate. False, writing nothing, when no bus of *module* does that.
+    """
+    for bus in module.module_bus.component_bus_by_port.values():
+        joints = getattr(bus, "inner_bus", bus)
+        if hasattr(joints, "reply_round_trip"):
+            trip = joints.reply_round_trip(component_names)
+            print(f"\nPosition request to reply, one motor at a time: median {trip * 1e3:.3f} ms")
+            print(
+                "Each reading is stamped with when its reply arrived, so its age "
+                "since is measured on every read; receive_latency covers only the "
+                "reply's trip from the motor, taken as half the round trip."
+            )
+            save_module_field(module, "receive_latency", round(trip / 2.0, 6))
+            return True
+    return False
 
 
 def report_read_latency(durations: np.ndarray) -> float:

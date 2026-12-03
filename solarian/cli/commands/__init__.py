@@ -101,6 +101,14 @@ CommandRegistry.register_lazy(
     category="Robot",
 )
 CommandRegistry.register_lazy(
+    "tune-arm",
+    module_path=f"{_pkg}.tune_arm",
+    help="Test how cleanly an arm follows policy-shaped chunks, and tune its motor gains until it does.",
+    config_name="robot",
+    setup_modules=("robot",),
+    category="Robot",
+)
+CommandRegistry.register_lazy(
     "calibrate-gripper",
     module_path=f"{_pkg}.calibrate_gripper",
     help="Measure the gripper's max_speed and its two latencies, into the module yaml.",
@@ -181,6 +189,22 @@ CommandRegistry.register_lazy(
     config_name="controller",
     setup_modules=("controller", "observation", "action"),
     category="Controller",
+)
+CommandRegistry.register_lazy(
+    "analyze-policy",
+    module_path=f"{_pkg}.analyze_policy",
+    help="Check an arm, gripper, camera and policy together, and report what to fix.",
+    config_name="controller",
+    setup_modules=("controller", "observation", "action"),
+    category="Controller",
+)
+CommandRegistry.register_lazy(
+    "analyze-episode",
+    module_path=f"{_pkg}.analyze_episode",
+    help="Report how an arm followed its commands, and its policy's chunks, in one recorded episode.",
+    config_name="robot",
+    setup_modules=(),
+    category="Recording",
 )
 CommandRegistry.register_lazy(
     "calibrate-controller",

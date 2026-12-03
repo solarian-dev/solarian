@@ -29,6 +29,7 @@ class _JointBus:
 
     port = "test"
     is_connected = True
+    sample_times: dict[str, float] = {}
 
     def __init__(self, norm: float):
         self.norm = norm

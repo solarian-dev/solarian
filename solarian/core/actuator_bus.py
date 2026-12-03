@@ -26,7 +26,13 @@ class ActuatorBus(ComponentBus):
         class MyActuator(Actuator):
             bus_class = MyBus
     """
-    
+
+    #: The motor gains ``solarian tune-arm --tune`` sweeps, in sweep order:
+    #: ``(motor_params key, values)``, the vendor default first and then
+    #: softer. Each key is swept with the earlier ones held at their best.
+    #: Empty for a bus whose gains are not worth tuning.
+    tuning_grid: tuple[tuple[str, tuple[float, ...]], ...] = ()
+
     def __init__(self, port: str, components: Dict[str, Actuator], calibration: Dict[str, MotorCalibration] | None = None):
         super().__init__(port, components, calibration)
         self.components = components

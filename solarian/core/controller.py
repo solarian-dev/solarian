@@ -58,6 +58,7 @@ from solarian.core.skill import (
     Tool,
     failure_reason,
     refuse_disabled_modules,
+    trace_actions,
     written_modules,
 )
 from solarian.utils import profile, manual_profile, get_class, StatusBoard
@@ -1323,7 +1324,11 @@ class Controller(EventHost, ABC):
         #: The episode boundary the robot has not confirmed yet, resent every
         #: tick by :meth:`_retry_record_request`.
         self._record_request: Action | None = None
-        self._record_request_id = 0
+        # The robot keeps echoing the last id it acted on after a controller
+        # exits. Counting from wall-clock ms puts this controller's ids above
+        # any an earlier one left there; counting from 0, its first request
+        # would read as already answered and never be sent.
+        self._record_request_id = time.time_ns() // 1_000_000
         self._record_request_deadline = 0.0
 
     @event_handler(EventType.KEY_DOWN)
@@ -1387,7 +1392,12 @@ class Controller(EventHost, ABC):
         if robot is not None:
             self.recording_targets["robot"] = bool(robot)
 
-    def start_recording(self, task: str | None = None, session: str | None = None) -> None:
+    def start_recording(
+        self,
+        task: str | None = None,
+        session: str | None = None,
+        cameras: list[str] | None = None,
+    ) -> None:
         """Open an episode on whichever sides the switches select.
 
         The robot's side is a request sent down the ordinary action path, and
@@ -1398,6 +1408,8 @@ class Controller(EventHost, ABC):
             task: Stamped on the episode. Defaults to the controller's ``task``.
             session: Name of the session this episode is filed under. ``None``
                 leaves each side on whichever session it is already writing.
+            cameras: Camera modules whose video the robot encodes for this
+                episode; ``None`` for all of them.
         """
         self.episode_over.clear()
         targets = dict(self.recording_targets)
@@ -1419,7 +1431,9 @@ class Controller(EventHost, ABC):
                 if recorder is not None and recorder.session_dir_name == self._session_dir
                 else None
             )
-            self._request_recording(ActionType.RECORD_START, {**start, "min_episode": min_episode})
+            self._request_recording(
+                ActionType.RECORD_START, {**start, "min_episode": min_episode, "cameras": cameras}
+            )
         if not targets["controller"]:
             return
         if targets["robot"]:
@@ -1688,6 +1702,7 @@ class Controller(EventHost, ABC):
             # turns out to be scheduled.
             skill.observations = self.observation_buffers
             skill.event_inbox = event_inbox_for(skill)
+            skill.trace_outbox = event_inbox_for(skill)
             skill.action_queues = {
                 module_name: queue
                 for module_name, queue in (
@@ -1981,6 +1996,20 @@ class Controller(EventHost, ABC):
         )
         logger.info("Stopping service %s/%s", module, field)
 
+    def relax(self, *modules: str) -> None:
+        """Cut torque on *modules* until their next motion command.
+
+        For an arm parked where it rests, so its motors stop heating while
+        nothing drives it.
+        """
+        self._pending_actions.append(
+            Action(
+                action_type=ActionType.MODULE_ACTION,
+                data={name: {"action_type": ActionType.RELAX, "data": {}} for name in modules},
+            )
+        )
+        logger.info("Relaxing %s", ", ".join(modules))
+
     def _adopt_robot_disabled(self, reported: set[str]) -> None:
         """Take the robot's word for which of its modules run, over this side's yamls.
 
@@ -2077,6 +2106,8 @@ class Controller(EventHost, ABC):
 
         self._retry_remote_stops()
         self._run_control_calls()
+        for skill in list(self._local_skills.values()):
+            self._pending_actions.extend(trace_actions(skill))
         if self._pending_actions:
             return self._pending_actions.pop(0)
 

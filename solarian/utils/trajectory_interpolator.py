@@ -746,6 +746,50 @@ class PoseTrajectoryInterpolator(TrajectoryInterpolator):
 
         return PoseTrajectoryInterpolator(times, poses)
 
+    def schedule_waypoints(self, poses, times, curr_time, last_waypoint_time,
+                           max_pos_speed=np.inf,
+                           max_rot_speed=np.inf) -> "PoseTrajectoryInterpolator":
+        """``schedule_waypoint`` for each pose in turn, each one's time the next one's
+        ``last_waypoint_time``, building the trajectory once rather than twice per pose.
+
+        *times* must increase. A policy chunk is several waypoints scheduled
+        on one module tick, and on a Raspberry Pi each rebuild costs about half
+        a millisecond.
+        """
+        poses = np.asarray(poses, dtype=np.float64)
+        interp = self.schedule_waypoint(
+            poses[0], times[0], max_pos_speed=max_pos_speed, max_rot_speed=max_rot_speed,
+            curr_time=curr_time, last_waypoint_time=last_waypoint_time,
+        )
+        if len(poses) == 1:
+            return interp
+        assert np.all(np.diff(times) > 0) and times[0] > curr_time
+        knot_t = list(interp.times)
+        knot_p = list(interp.poses)
+        rot = st.Rotation.from_rotvec(poses[:, 3:])
+        turns = (rot[1:] * rot[:-1].inv()).magnitude()
+        for k in range(1, len(poses)):
+            last = float(times[k - 1])
+            if knot_t[-1] > last:
+                # The speed limit stretched the last waypoint past its time;
+                # as in trim, the trajectory now ends where it was at that time.
+                end_pose = PoseTrajectoryInterpolator(
+                    np.array(knot_t[-2:]), np.array(knot_p[-2:])
+                )(last)
+                knot_t[-1], knot_p[-1] = last, end_pose
+                pos_dist, rot_dist = pose_distance(end_pose, poses[k])
+            else:
+                pos_dist = np.linalg.norm(poses[k, :3] - knot_p[-1][:3])
+                rot_dist = turns[k - 1]
+            duration = max(times[k] - last, pos_dist / max_pos_speed, rot_dist / max_rot_speed)
+            end_time = last + duration
+            if end_time <= knot_t[-1]:
+                knot_p[-1] = poses[k]
+            else:
+                knot_t.append(end_time)
+                knot_p.append(poses[k])
+        return PoseTrajectoryInterpolator(np.array(knot_t), np.array(knot_p))
+
     def __call__(self, t: Union[numbers.Number, np.ndarray]) -> np.ndarray:
         is_single = False
         if isinstance(t, numbers.Number):

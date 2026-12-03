@@ -111,6 +111,44 @@ def test_merge_cartesian_without_yaml_uses_axis_id_and_hardware_port() -> None:
     assert merged.port == "/dev/ttyACM0"
 
 
+def test_patch_actuator_fields_writes_a_mapping_over_a_flow_or_a_block_one(tmp_path: Path) -> None:
+    path = tmp_path / "arm.yaml"
+    path.write_text(
+        """\
+actuators:
+    shoulder_lift:
+        id: 2
+        motor_params: {limit_cur: 13.0, loc_kp: 40.0}  # tuned
+    elbow_flex:
+        id: 3
+        motor_params:
+            loc_kp: 40.0
+            # the vendor default
+            spd_kp: 6.0
+
+        limit_max: 1.0
+    wrist_flex:
+        id: 4
+""",
+        encoding="utf-8",
+    )
+    patch_actuator_fields(
+        str(path),
+        {
+            "shoulder_lift": {"motor_params": {"limit_cur": 13.0, "loc_kp": 20.0}},
+            "elbow_flex": {"motor_params": {"loc_kp": 20.0, "spd_kp": 4.0}},
+            "wrist_flex": {"motor_params": {"loc_kp": 30}},
+        },
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "motor_params: {limit_cur: 13, loc_kp: 20} # tuned" in text
+    assert "the vendor default" not in text
+    data = yaml.safe_load(text)["actuators"]
+    assert data["shoulder_lift"]["motor_params"] == {"limit_cur": 13.0, "loc_kp": 20.0}
+    assert data["elbow_flex"] == {"id": 3, "motor_params": {"loc_kp": 20.0, "spd_kp": 4.0}, "limit_max": 1.0}
+    assert data["wrist_flex"]["motor_params"] == {"loc_kp": 30}
+
+
 def test_patch_actuator_fields_replaces_and_appends(tmp_path: Path) -> None:
     path = tmp_path / "arm.yaml"
     path.write_text(

@@ -43,6 +43,7 @@ from solarian.core.recording.session import (
     MANIFEST_FILE,
     SESSION_FILE,
     TABLE_FILE,
+    TRACE_DIR,
     VIDEO_DIR,
 )
 
@@ -211,6 +212,25 @@ class Session:
         import pyarrow.parquet as pq
 
         return pq.read_table(pa.BufferReader(self.read_bytes(f"{episode_dir(episode)}/{TABLE_FILE}")))
+
+    def traces(self, episode: int) -> list[str]:
+        """The trace streams ``episode`` carries: module names and skill streams."""
+        prefix = f"{TRACE_DIR}/"
+        return sorted(
+            m[len(prefix):].removesuffix(".parquet")
+            for m in self.episode_members(episode)
+            if m.startswith(prefix) and m.endswith(".parquet")
+        )
+
+    def read_trace(self, episode: int, stream: str):
+        """``trace/<stream>.parquet`` of ``episode`` as a pyarrow Table, or None if absent."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        member = f"{episode_dir(episode)}/{TRACE_DIR}/{stream}.parquet"
+        if member not in self.names:
+            return None
+        return pq.read_table(pa.BufferReader(self.read_bytes(member)))
 
     def read_targets(self, episode: int, camera: str) -> dict[str, np.ndarray] | None:
         """The arrays of a targets npz (``mask`` stays bit-packed), or None if absent."""
