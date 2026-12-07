@@ -102,6 +102,10 @@ def hinge_arrow_ends(origin, axis, length: float = 0.10):
 class MujocoWorldServer(Process):
     """Process that owns the composed MuJoCo scene and serves module I/O."""
 
+    #: Shares the host's cores, as a ``BusServer`` without an ``own_core``
+    #: module does: it serves every module, so it cannot have one module's core.
+    core = None
+
     def __init__(
         self,
         scene: SceneConfig,

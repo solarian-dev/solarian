@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import Future
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
 import solarian.cli.commands.analyze_policy as analyze_policy
 from solarian.analysis.report import Run
-from solarian.core.ui.base import UIImage
 
 
 class _Tool:
@@ -26,7 +25,6 @@ class _Controller:
     def __init__(self):
         self.running = True
         self.log: list = []
-        self.cfg = SimpleNamespace(agent=None)
         self.tools = {"cup_arrange": _Tool("cup_arrange", self.log)}
         self.robot_recording = {"enabled": True, "active": False, "episode": 3, "session": "0007_s", "robot_dir": "R"}
         #: What the project's on_start left running.
@@ -70,47 +68,81 @@ class _Controller:
     def relax(self, *modules):
         self.log.append(("relax", modules))
 
-    def agent_inputs(self):
-        frame = UIImage(label="right_wrist_camera/image", data=np.zeros((48, 64, 3), np.uint8))
-        return [frame], {}
-
 
 SPEC = {"arm": "right_arm", "gripper": "right_gripper", "camera": "right_wrist_camera", "execution_place": "server"}
-CHECK = {"tool": "cup_arrange", "start_tool": "home", "view_tool": "look", "trials": 2, "trial_s": 1, "object": "cup"}
+CHECK = {"tool": "cup_arrange", "start_tool": "home", "trials": 2, "object": "cup"}
+MODULES = {"arm": "right_arm", "gripper": "right_gripper"}
+PARK = [("tool", "ground", MODULES), ("relax", ("right_arm", "right_gripper"))]
 
 
 @pytest.fixture
 def quick(monkeypatch):
     monkeypatch.setattr(analyze_policy.time, "sleep", lambda s: None)
-    answers = iter(["", "y", "", "n"])
-    monkeypatch.setattr(analyze_policy, "_ask", lambda prompt: next(answers))
 
 
-def test_each_trial_starts_home_records_only_the_policy_then_looks_and_is_judged(quick, tmp_path):
+def _operator(monkeypatch, controller, *answers):
+    """Answer the prompts in turn, logging each by its first word beside what the controller did."""
+    answers = iter(answers)
+
+    def ask(prompt):
+        controller.log.append(("ask", prompt.split()[0]))
+        return next(answers)
+
+    monkeypatch.setattr(analyze_policy, "_ask", ask)
+
+
+def test_the_operator_starts_ends_and_judges_each_attempt_with_the_arm_resting_between(quick, tmp_path, monkeypatch):
     controller = _Controller()
+    # A key that is not y or n is asked again.
+    _operator(monkeypatch, controller, "", "", "", "y", "", "", "", "maybe", "n")
     run = Run(skill="cup", arm="right_arm", gripper="right_gripper")
     session = analyze_policy._Session(controller, "cup", SPEC, CHECK, ["benchmark"], OmegaConf.create({}), tmp_path, run)
     session()
 
-    modules = {"arm": "right_arm", "gripper": "right_gripper"}
-    one_trial = [
-        ("tool", "home", modules),
-        ("record", "analyze-policy cup: trial {n}", ["right_wrist_camera"]),
-        ("skill", "cup_arrange", {"config": "cup.yaml"}),
-        ("seal",),
-        ("tool", "look", modules),
-    ]
-    expected = [("stop", "teleop"), ("targets", False, True)] + [
-        (*step[:1], step[1].format(n=n), *step[2:]) if step[0] == "record" else step
-        for n in (1, 2) for step in one_trial
-    ] + [("tool", "ground", modules), ("relax", ("right_arm", "right_gripper"))]
+    def trial(n, verdict_asks):
+        return [
+            *PARK,
+            ("ask", "Trial"),
+            ("tool", "home", MODULES),
+            ("ask", "Press"),
+            ("record", f"analyze-policy cup: trial {n}", ["right_wrist_camera"]),
+            ("skill", "cup_arrange", {"config": "cup.yaml"}),
+            ("ask", "The"),
+            ("stop", "policy"),
+            ("seal",),
+            *[("ask", "Did")] * verdict_asks,
+        ]
+
+    expected = [("stop", "teleop"), ("targets", False, True), *trial(1, 1), *trial(2, 2), *PARK]
     assert controller.log == expected
 
     saved = Run.load(tmp_path)
     assert [(e.trial, e.episode, e.session, e.robot_dir) for e in saved.episodes] == [(1, 3, "0007_s", "R"), (2, 4, "0007_s", "R")]
-    # No monitor is configured, so the operator decides.
-    assert [(e.success, e.by_operator) for e in saved.episodes] == [(True, True), (False, True)]
-    assert (tmp_path / "trial_1.jpg").stat().st_size > 0
+    assert [e.success for e in saved.episodes] == [True, False]
+
+
+def test_a_skipped_trial_or_a_stop_leaves_the_arm_parked_once(quick, tmp_path, monkeypatch):
+    controller = _Controller()
+    _operator(monkeypatch, controller, "s", "", "q")
+    run = Run(skill="cup", arm="right_arm", gripper="right_gripper")
+    session = analyze_policy._Session(controller, "cup", SPEC, CHECK, ["benchmark"], OmegaConf.create({}), tmp_path, run)
+    session()
+
+    assert controller.log[2:] == [
+        *PARK, ("ask", "Trial"),
+        ("ask", "Trial"), ("tool", "home", MODULES), ("ask", "Press"),
+        *PARK,
+    ]
+    assert run.episodes == []
+
+
+def test_a_run_from_before_operator_verdicts_still_loads(tmp_path):
+    Run("cup", "right_arm").save(tmp_path)
+    raw = json.loads((tmp_path / "run.json").read_text())
+    raw["episodes"] = [{"kind": "trial", "session": "s", "episode": 1, "trial": 1, "success": True,
+                        "p_success": 0.9, "by_operator": False, "image": "trial_1.jpg"}]
+    (tmp_path / "run.json").write_text(json.dumps(raw))
+    assert Run.load(tmp_path).episodes[0].success is True
 
 
 def test_the_tracking_test_runs_where_the_policy_does(quick, tmp_path, monkeypatch):

@@ -148,7 +148,7 @@ class PolicyServer(ServiceServer):
         async def predict(request: PredictRequest):
             require_loaded()
             try:
-                result = server.predict(decode_arrays(request.obs_dict), **(request.kwargs or {}))
+                result = server.predict(decode_arrays(request.obs_dict), **decode_arrays(request.kwargs or {}))
                 if not isinstance(result, dict) or "action" not in result:
                     raise ValueError("PolicyServer.predict must return a dict containing 'action'")
                 action = result["action"]

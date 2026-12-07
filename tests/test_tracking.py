@@ -157,6 +157,23 @@ def test_a_driven_arm_is_scored_against_the_shared_marks(clock, ring_rad, passes
     assert np.isfinite(tracking_cost(scored))
 
 
+def _scored(shape: float, tip: dict) -> dict:
+    return {
+        "moving": {"worst_joint": "j", "worst_shape": shape, "joints": {"j": {"delay_ms": 50.0}}, "tip": tip},
+        "rest_jitter_deg": 0.01,
+    }
+
+
+def test_a_tip_that_overshoots_costs_more_than_a_little_shape():
+    stiffer = tracking_cost(_scored(0.86, {"ratio": 1.74}))
+    assert stiffer > tracking_cost(_scored(0.91, {"ratio": 0.72}))
+    assert tracking_cost(_scored(0.91, {"ratio": 0.72})) == tracking_cost(_scored(0.91, {"ratio": 0.95}))
+
+
+def test_without_kinematics_the_tip_adds_nothing():
+    assert tracking_cost(_scored(0.8, {})) == tracking_cost(_scored(0.8, {"ratio": 0.9}))
+
+
 def test_a_measure_that_could_not_be_taken_does_not_fail():
     assert all(c.passed for c in check({}))
     assert not Check(SHAPE, 0.9).passed

@@ -85,6 +85,10 @@ class Module(ABC):
     #: Overridable per instance and via ``execution:`` in the module YAML.
     execution_mode: ExecutionMode = ExecutionMode.PROCESS
 
+    #: The CPU core the robot gave this module's process for ``own_core``;
+    #: ``None`` to share the host's.
+    core: int | None = None
+
     #: Event types this module can emit, for discovery and documentation.
     #: Declaring an event type here does not by itself emit anything; the
     #: module calls :meth:`emit` when the thing actually happens.
@@ -1006,6 +1010,9 @@ class Module(ABC):
             )
             if self.cfg is not None and self.cfg.nice:
                 set_niceness(self.cfg.nice, f"Module {self.name}")
+            # Before the device opens, so the threads it starts inherit it.
+            if self.core is not None:
+                os.sched_setaffinity(0, {self.core})
 
         logger.info(f"Starting module {self.name}")
         self._register_action_handlers()

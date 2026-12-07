@@ -140,6 +140,8 @@ def test_a_policy_client_drives_any_policy_server(serve):
     assert raw.tolist() == action.tolist(), "raw_action defaults to action"
     full = client.predict_full({"x": np.ones(3)}, scale=0.5)
     assert full["info"] == {"scale": 0.5}
+    full = client.predict_full({"x": np.ones(3)}, scale=np.full(3, 0.5, dtype=np.float32))
+    assert full["info"] == {"scale": [0.5, 0.5, 0.5]}, "an array kwarg arrives as an array"
     client.reset()
     assert server.resets == 1
     assert client.info() == {"model_name": "doubler"}, "a policy's /info is its model_info"

@@ -254,7 +254,7 @@ Tests whether the arm follows a policy's chunks cleanly, and with `tune=true` tu
 
 You place the arm where the task works. It then follows about 25 seconds of chunks shaped like a UMI policy's: a new 16-step plan every second, anchored 600 ms in the past, each 25 mm off the last. The path holds still, sweeps a lifted figure-eight with a wrist twist, then dashes between four corners and stops at each. The run is scored against three marks: ringing on the worst joint after its delay is shifted out (the *shape*, at most 0.7), tool-tip motion over commanded (at most 2.5), and jitter while holding still (at most 0.1°).
 
-With `tune=true` it sweeps the gains the motors' bus declares, on the joints that failed or on the worst joint if none did. Robstride sweeps `loc_kp` 40, 30, 20 and 15, then `spd_kp` 6 and 4; Feetech sweeps `P_Coefficient`, then `D_Coefficient`. Between candidates the arm parks at its rest pose, or asks you to hold it when it has none, while the motors take the new gains with torque off. The candidate with the lowest shape plus a lag penalty is written to each tuned joint's `motor_params`. Lowering a gain always lowers the shape and always adds lag, and the penalty keeps the sweep from choosing a clean but late arm.
+With `tune=true` it sweeps the gains the motors' bus declares, on the joints that failed or on the worst joint if none did. Robstride sweeps `spd_kp` 8, then `loc_kp` 30, 20 and 15; Feetech sweeps `P_Coefficient`, then `D_Coefficient`. Between candidates the arm parks at its rest pose, or asks you to hold it when it has none, while the motors take the new gains with torque off. The candidate with the lowest cost is written to each tuned joint's `motor_params`. The cost is the shape plus penalties for lag and for a tool tip that moves faster than commanded. Lowering a gain always lowers the shape and always adds lag, so the lag penalty keeps the sweep from choosing a clean but late arm.
 
 Each run's metrics and plots go to `reports/tune-arm/<arm>/<time>/`.
 
@@ -411,14 +411,14 @@ Writes the calibration values from YAML into the controller hardware.
 ### `analyze-policy`
 
 ```bash
-solarian analyze-policy skill=<conf/skills file> ['stages=[preflight,tracking,benchmark]'] [trials=5] [confirm=false]
+solarian analyze-policy skill=<conf/skills file> ['stages=[preflight,tracking,benchmark]'] [trials=5]
 solarian analyze-policy report=<report folder>
 solarian analyze-policy 'compare=[<before folder>,<after folder>]'
 ```
 
 Checks an arm, gripper, camera and policy together, and writes a report that ends with what to fix. Run it with the robot, the relay and the policy server up. The skill's yaml needs a `check:` block; [Policy readiness](/docs/policy_readiness) walks through it and through reading the report.
 
-It runs three stages. **preflight** reads the configuration and moves nothing. **tracking** sends synthetic chunks shaped like the policy's from wherever the policy runs, and scores how the arm follows them. **benchmark** runs the policy for `trials` trials, with a vision model judging each one from the wrist camera.
+It runs three stages. **preflight** reads the configuration and moves nothing. **tracking** sends synthetic chunks shaped like the policy's from wherever the policy runs, and scores how the arm follows them. **benchmark** runs the policy for `trials` trials of one approach each: you start each one, end it when the first approach is over, and say whether it succeeded.
 
 Each episode is recorded on the robot. The report goes to `reports/analyze-policy/<skill>/<time>/`. Its motion analysis reads the robot's recordings, so when they are not on this host, run `report=<folder>` where they are. `compare=` lines two reports up, which is how a change is judged.
 
@@ -490,6 +490,14 @@ solarian umi-slam datasets/cup_session
 ```
 
 Turns a directory of GoPro or Lumi collector MP4s into `dataset.zarr.zip` for UMI training. This is not a `solarian record` session. ORB-SLAM3 runs in Docker image `chicheng/orb_slam3:latest` and GoPro IMU extraction in `chicheng/openicc:latest`. If an image is not already on this machine, the command asks before downloading it. The copied pipeline is from [Universal Manipulation Interface](https://github.com/real-stanford/universal_manipulation_interface) (MIT). Add the dataset it writes to `task.dataset_mix` in a training file, `conf/training/<name>.yaml`. See [Training](/docs/training).
+
+### `umi-replay-chunks`
+
+```bash
+solarian umi-replay-chunks <dump folder> [--server URL] [--mode SETTING ...] [--limit N]
+```
+
+Replays a UMI policy run's recorded inferences through a policy server, once per smoothing setting, and prints how far consecutive chunks disagree where they overlap and at the seam. The run must have been recorded with `dump_policy_obs` in its skill config. A `--mode` is `baseline` or predict options as `key=value,...` (`rtc=soft`, `candidates=8`, `noise=episode`, `num_inference_steps=8`), and the first one is what the rest are compared with. Without `--mode`, it compares the baseline, episode noise, RTC and eight candidates. See [Policy Readiness](/docs/policy_readiness#check-a-server-setting-offline-first).
 
 ### `train`
 

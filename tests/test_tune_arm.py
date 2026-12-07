@@ -32,6 +32,8 @@ class _Arm:
             "wrist": _Actuator({"loc_kp": 40.0}),
         }
         self.rest = rest
+        self.start_relaxed = False
+        self.relaxed = False
         self.events: list = []
 
     def rest_joints(self):
@@ -51,6 +53,12 @@ class _Arm:
 
     def initialize_hardware(self):
         self.events.append("initialize")
+        self.apply_motor_params()
+        self.relaxed = self.start_relaxed
+
+    def energise(self):
+        self.events.append("energise")
+        self.relaxed = False
 
 
 def _scored(loc_kp, spd_kp):
@@ -96,10 +104,22 @@ def test_gains_change_only_parked_with_torque_off_and_the_arm_returns(arm):
     assert arm.events == [
         ("moveJ", [0.0, 0.0]),
         "disable",
-        ("write", {"loc_kp": 20.0, "spd_kp": 6.0}),
         "initialize",
+        ("write", {"loc_kp": 20.0, "spd_kp": 6.0}),
         ("moveJ", [0.5, 0.1]),
     ]
+
+
+def test_an_arm_that_starts_relaxed_is_energised_before_it_returns(arm):
+    arm.start_relaxed = True
+    tune_arm._apply_gains(arm, {"lift": {"loc_kp": 30.0}}, [0.5, 0.1])
+    assert arm.events[-3:] == [("write", {"loc_kp": 30.0}), "energise", ("moveJ", [0.5, 0.1])]
+
+
+def test_an_arm_that_does_not_return_after_new_gains_stops_the_sweep(arm, monkeypatch):
+    monkeypatch.setattr(arm, "read_joints", lambda: {"lift": 0.0, "wrist": 0.0})
+    with pytest.raises(RuntimeError, match="not following"):
+        tune_arm._apply_gains(arm, {"lift": {"loc_kp": 30.0}}, [0.5, 0.1])
 
 
 def test_an_arm_without_a_rest_pose_is_held_by_the_user(arm, monkeypatch):
@@ -109,6 +129,25 @@ def test_an_arm_without_a_rest_pose_is_held_by_the_user(arm, monkeypatch):
     tune_arm._apply_gains(arm, {"lift": {"loc_kp": 30.0}}, [0.5, 0.1])
     assert len(prompts) == 2 and "Support the arm" in prompts[0]
     assert arm.events[0] == "disable"
+
+
+def test_a_test_run_parks_the_arm_before_torque_is_released(arm, monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def running(module, warning, confirm=True):
+        yield module
+        module.disable_torque()
+
+    monkeypatch.setattr(tune_arm, "pick_module", lambda *a, **k: arm)
+    monkeypatch.setattr(tune_arm, "module_running", running)
+    monkeypatch.setattr(tune_arm, "free_drive_pose", lambda module, prompt: None)
+    monkeypatch.setattr(tune_arm, "_reachable_path", lambda module, center: object())
+    monkeypatch.setattr(tune_arm, "_print", lambda *a: None)
+    monkeypatch.setattr(TuneArmCommand, "_report", lambda *a: None)
+
+    TuneArmCommand().handle(OmegaConf.create({}))
+    assert arm.events == [("moveJ", [0.0, 0.0]), "disable"]
 
 
 def test_no_better_candidate_restores_the_current_gains_and_writes_nothing(arm, monkeypatch):

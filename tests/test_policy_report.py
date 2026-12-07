@@ -11,6 +11,7 @@ import pytest
 
 import solarian.core.recording.archive as archive
 from solarian.analysis.report import (
+    COMPARE_KEYS,
     EpisodeRef,
     Run,
     build_report,
@@ -106,9 +107,9 @@ def report_dir(tmp_path, monkeypatch):
     run = Run(skill="cup_arrange_right_arm", arm="right_arm", gripper="right_gripper", object="the cup and saucer")
     run.episodes = [
         EpisodeRef("tracking", "0001_session", 0, robot_dir="Robot_pi"),
-        EpisodeRef("trial", "0001_session", 1, robot_dir="Robot_pi", trial=1, success=True, p_success=0.9),
-        EpisodeRef("trial", "0001_session", 2, robot_dir="Robot_pi", trial=2, success=False, p_success=0.2),
-        EpisodeRef("trial", "0002_elsewhere", 0, trial=3, success=True, p_success=0.8, by_operator=True),
+        EpisodeRef("trial", "0001_session", 1, robot_dir="Robot_pi", trial=1, success=True),
+        EpisodeRef("trial", "0001_session", 2, robot_dir="Robot_pi", trial=2, success=False),
+        EpisodeRef("trial", "0002_elsewhere", 0, trial=3, success=True),
     ]
     run.preflight = [
         {"ok": False, "what": "right_arm.action_latency", "value": "not set", "fix": "Run calibrate-arm"},
@@ -139,7 +140,7 @@ def test_a_report_scores_every_found_episode_and_says_what_to_do(report_dir):
     # Setup first, then the arm, each fix once though two checks name it.
     assert todo.index("Run calibrate-arm") < todo.index("tune-arm")
     assert todo.count("tune-arm") == 1
-    assert "smoothing routes" in todo
+    assert "smoothing settings" in todo
     assert "2 of 3 trials succeeded" in summary
     assert "0002_elsewhere" in summary.split("## Not analysed")[1]
     page = (out / "report.html").read_text()
@@ -188,6 +189,27 @@ def test_compare_lines_up_two_reports(report_dir):
     lines = compare(before, after)
     rate = next(line for line in lines if line.startswith("| Success rate"))
     assert rate.endswith("| 0.67 | 1.00 | +0.33 |")
+    assert not any(line.startswith("| setting") for line in lines)
+
+
+def test_compare_lists_the_settings_that_changed(report_dir):
+    out, recordings = report_dir
+    run = Run.load(out)
+    run.settings = {"skill": {"steps_per_inference": 8, "smoothing": {"rtc": False}},
+                    "arm": {"pose_interpolation": None, "max_speed": [0.3, 1.0]}}
+    run.save(out)
+    before = build_report(out, recordings)
+    after = json.loads(json.dumps(before))
+    after["settings"]["skill"]["smoothing"] = {"rtc": "soft", "chunk_blend_s": 0.2}
+    after["settings"]["arm"]["pose_interpolation"] = "cubic"
+    lines = compare(before, after)
+    assert lines[len(COMPARE_KEYS) + 2:len(COMPARE_KEYS) + 5] == ["", "| setting | before | after |", "|---|---|---|"]
+    assert lines[len(COMPARE_KEYS) + 5:] == [
+        "| arm.pose_interpolation | default | cubic |",
+        "| skill.smoothing.chunk_blend_s | default | 0.2 |",
+        "| skill.smoothing.rtc | False | soft |",
+    ]
+    assert compare(before, before)[-1] == "| (none changed) | | |"
 
 
 def test_wilson_is_wide_at_five_trials():

@@ -93,11 +93,13 @@ class IKActuatorBus(ActuatorBus):
         # asks for the same pose again (a hold) reuses them.
         self._solved_target: np.ndarray | None = None
         self._solved_q: np.ndarray | None = None
-        # How long (ms) the last pose read, IK solve and joint write took; the
-        # solve is 0 on a tick that reused the last one.
+        # How long (ms) the last pose read, IK solve and joint write took, and
+        # how many solve+integrate passes the solve ran; the solve is 0 on a
+        # tick that reused the last one.
         self.read_ms = float("nan")
         self.solve_ms = float("nan")
         self.write_ms = float("nan")
+        self.solve_iterations = 0
         self.joint_components = dict(joint_components)
         self.cartesian_components = dict(cartesian_components)
         super().__init__(
@@ -129,7 +131,9 @@ class IKActuatorBus(ActuatorBus):
         self.ik_iterations = 12
         self.ik_pos_tol = 1e-4  # metres
         self.ik_ori_tol = 1e-3  # radians
-        self.ik_step_tol = 1e-5  # radians, well under any joint's command resolution
+        # Radians. On streamed policy targets, 1e-5 costs a third more passes
+        # and moves the tip by under a micrometre.
+        self.ik_step_tol = 1e-4
 
     # -- what the last tick did, for traces -------------------------------
     @property
@@ -341,6 +345,7 @@ class IKActuatorBus(ActuatorBus):
         ):
             q_next = self._solved_q
             self.solve_ms = 0.0
+            self.solve_iterations = 0
         else:
             started = time.perf_counter()
             q_next, converged = self._solve(seed, target, dt)
@@ -371,9 +376,11 @@ class IKActuatorBus(ActuatorBus):
         """
         self.backend.set_q(seed)
         q = seed
+        self.solve_iterations = 0
         for _ in range(max(1, int(self.ik_iterations))):
             v = self.backend.solve(target, dt)
             q_prev, q = q, np.asarray(self.backend.integrate(v, dt), dtype=float)
+            self.solve_iterations += 1
             if np.max(np.abs(q - q_prev)) < self.ik_step_tol:
                 return q, True
             self.backend.set_q(q)

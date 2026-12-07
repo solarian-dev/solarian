@@ -46,12 +46,18 @@ def failed(scored: dict) -> list:
 
 
 def tracking_cost(scored: dict) -> float:
-    """One number to rank gain candidates by: shape, plus a penalty for lag.
+    """One number to rank gain candidates by: shape, plus penalties for lag and a tip that overshoots.
 
     Lowering a position gain always lowers the shape, and always adds lag;
     past some point the arm follows a clean but late copy of the path, which
     a policy that closes its loop through the camera cannot use. 10 ms of
     delay on the worst joint costs as much as 0.05 of shape.
+
+    Shape is per joint; the tip ratio is what the fingers do. A stiffer joint
+    can trade a little shape for a tip that moves faster than it was told,
+    which is the wiggle that misses a cup handle. Each 0.1 of ratio above 1
+    costs as much as 0.05 of shape. Without kinematics there is no ratio,
+    and no penalty.
     """
     moving = scored["moving"]
     worst = moving.get("worst_joint")
@@ -60,7 +66,9 @@ def tracking_cost(scored: dict) -> float:
     delay = moving["joints"][worst]["delay_ms"]
     rest = scored["rest_jitter_deg"]
     buzz = 10.0 if rest > REST_JITTER.most else 0.0
-    return float(moving["worst_shape"] + 0.005 * delay + buzz)
+    tip = moving.get("tip", {}).get("ratio", float("nan"))
+    overshoot = 0.5 * max(tip - 1.0, 0.0) if np.isfinite(tip) else 0.0
+    return float(moving["worst_shape"] + 0.005 * delay + buzz + overshoot)
 
 
 def drive_module(

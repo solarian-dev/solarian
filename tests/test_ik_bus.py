@@ -80,6 +80,7 @@ def test_a_target_the_posture_holds_off_ends_the_solve_early(ik):
     bus, _, solves = ik
     bus.write(_pose(0.3))
     assert 0 < len(solves) < bus.ik_iterations
+    assert bus.solve_iterations == len(solves)
 
 
 def test_holding_a_target_reuses_its_solution(ik):
@@ -89,6 +90,7 @@ def test_holding_a_target_reuses_its_solution(ik):
     bus.write(_pose(0.3))
     assert len(solves) == solved
     assert inner.norm == commanded
+    assert bus.solve_iterations == 0
     bus.write(_pose(0.31))
     assert len(solves) > solved
 

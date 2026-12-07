@@ -46,6 +46,10 @@ _VELOCITY_DT = 0.01
 # A profile shorter than this (s) is an instant: added to a monotonic clock
 # days into uptime, it would not even advance the time.
 _MIN_PROFILE_S = 1e-6
+# Furthest (rad) a cubic pose path may turn from its first orientation. It
+# interpolates rotation vectors relative to that one, and past this a vector
+# can flip to the far side of pi between two waypoints.
+_CUBIC_MAX_TURN = 0.9 * np.pi
 
 
 def _knots(total: float, dt: float) -> np.ndarray:
@@ -789,6 +793,40 @@ class PoseTrajectoryInterpolator(TrajectoryInterpolator):
                 knot_t.append(end_time)
                 knot_p.append(poses[k])
         return PoseTrajectoryInterpolator(np.array(knot_t), np.array(knot_p))
+
+    def cubic(self, start_velocity: np.ndarray, dt: float = _PROFILE_DT) -> "PoseTrajectoryInterpolator":
+        """The same waypoints at the same times, joined by a C1 cubic sampled every *dt*.
+
+        Each waypoint's tangent comes from its neighbours (Catmull-Rom), except
+        the first, which is *start_velocity* in :meth:`velocity`'s units, so a
+        path spliced onto a moving one keeps its speed there, and the last,
+        which is zero because the trajectory holds after it. Already sampled
+        segments stay as they are, so calling this again on its own output
+        changes nothing. A path turning further than ``_CUBIC_MAX_TURN`` from
+        its first orientation is returned unchanged.
+        """
+        times = self.times
+        if len(times) < 2 or np.any(np.diff(times) <= 0.0):
+            return self
+        poses = self.poses
+        rot0 = st.Rotation.from_rotvec(poses[0, 3:])
+        turn = (st.Rotation.from_rotvec(poses[:, 3:]) * rot0.inv()).as_rotvec()
+        if np.max(np.linalg.norm(turn, axis=1)) > _CUBIC_MAX_TURN:
+            return self
+        values = np.concatenate([poses[:, :3], turn], axis=1)
+        slopes = np.zeros_like(values)
+        slopes[0] = np.asarray(start_velocity, dtype=np.float64)
+        slopes[1:-1] = (values[2:] - values[:-2]) / (times[2:] - times[:-2])[:, None]
+        spline = si.CubicHermiteSpline(times, values, slopes, axis=0)
+        sample_t = np.concatenate(
+            [times[k] + _knots(times[k + 1] - times[k], dt)[:-1] for k in range(len(times) - 1)]
+            + [times[-1:]]
+        )
+        sampled = spline(sample_t)
+        out = np.empty((len(sample_t), 6))
+        out[:, :3] = sampled[:, :3]
+        out[:, 3:] = (st.Rotation.from_rotvec(sampled[:, 3:]) * rot0).as_rotvec()
+        return PoseTrajectoryInterpolator(sample_t, out)
 
     def __call__(self, t: Union[numbers.Number, np.ndarray]) -> np.ndarray:
         is_single = False

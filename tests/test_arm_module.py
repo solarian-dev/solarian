@@ -217,7 +217,7 @@ def test_module_action_params_roundtrip():
     assert "drop_timestamps" not in dumped
 
 
-def _bare_arm() -> ArmModule:
+def _bare_arm(splice_from: str = "commanded", pose_interpolation: str = "linear") -> ArmModule:
     """An ArmModule with just enough state for the pose interpolator path."""
     module = ArmModule.__new__(ArmModule)
     module.name = "test_arm"
@@ -226,6 +226,8 @@ def _bare_arm() -> ArmModule:
         interpolator_type=InterpolatorType.POSE,
         max_speed=[0.25, 0.6],
         max_joint_speed=None,
+        splice_from=splice_from,
+        pose_interpolation=pose_interpolation,
     )
     module.interp = None
     module.last_waypoint_time = 0.0
@@ -585,6 +587,60 @@ def test_replan_restarts_from_measured_pose_once_the_arm_stops_following():
     module = _bare_arm()
     t, commanded = _replan_halfway(module, trailing_m=0.10)
     np.testing.assert_allclose(module.interp(t)[:3], commanded[:3] - [0.10, 0.0, 0.0], atol=1e-6)
+
+
+def test_splice_from_measured_restarts_even_while_the_arm_follows():
+    module = _bare_arm(splice_from="measured")
+    t, commanded = _replan_halfway(module, trailing_m=0.02)
+    np.testing.assert_allclose(module.interp(t)[:3], commanded[:3] - [0.02, 0.0, 0.0], atol=1e-6)
+    assert module.reseeds == 1
+
+
+_T_CHUNK = 1000.0
+
+
+def _chunk(module: ArmModule, t_now: float, dy: float = 0.0) -> np.ndarray:
+    """Schedule six waypoints 0.1 s apart off one curve in x and y, under the
+    speed limit, ``dy`` metres to the side of it; their monotonic times."""
+    times = t_now + 0.1 * np.arange(1, 7)
+    s = times - _T_CHUNK
+    poses = [np.array([0.1 * si, 0.1 * si * si + dy, 0.0, 0.0, 0.0, 0.0]) for si in s]
+    module._schedule_pose_run(poses, list(times), t_now)
+    return times
+
+
+def _velocity_steps(module: ArmModule, times: np.ndarray) -> float:
+    """Largest change in commanded velocity over the 10 ms across an interior
+    waypoint, in m/s. The curve's own acceleration accounts for 0.002 of it."""
+    return max(
+        float(np.linalg.norm(module.interp.velocity(t + 0.01)[:3] - module.interp.velocity(t)[:3]))
+        for t in times[1:-2]
+    )
+
+
+def test_cubic_interpolation_passes_through_the_waypoints_without_velocity_steps():
+    linear, cubic = _bare_arm(), _bare_arm(pose_interpolation="cubic")
+    for module in (linear, cubic):
+        module._ensure_pose_interpolator(_T_CHUNK)
+        times = _chunk(module, _T_CHUNK)
+    np.testing.assert_allclose(cubic.interp(times), linear.interp(times), atol=1e-9)
+    assert _velocity_steps(linear, times) > 0.015
+    assert _velocity_steps(cubic, times) < 0.006
+
+
+@pytest.mark.parametrize("interpolation", ["linear", "cubic"])
+def test_a_cubic_replan_keeps_the_velocity_the_arm_had(interpolation):
+    module = _bare_arm(pose_interpolation=interpolation)
+    module._ensure_pose_interpolator(_T_CHUNK)
+    _chunk(module, _T_CHUNK)
+    t_splice = _T_CHUNK + 0.25
+    before = module.interp.velocity(t_splice)
+    _chunk(module, t_splice, dy=0.005)
+    step = float(np.linalg.norm(module.interp.velocity(t_splice + 0.01)[:3] - before[:3]))
+    if interpolation == "cubic":
+        assert step < 0.02
+    else:
+        assert step > 0.04
 
 
 def test_ik_tcp_survives_bind():

@@ -54,10 +54,14 @@ class BusServer(Process):
         calibration: Dict[str, "MotorCalibration"] | None,
         server_conns: Dict[str, Connection],
         nice: int = 0,
+        core: int | None = None,
     ):
         super().__init__(daemon=True)
         self._port = port
         self._nice = nice
+        #: The core of an ``own_core`` module on this port, which the server
+        #: runs on too; ``None`` to share the host's.
+        self.core = core
         self._bus_class = bus_class
         self._components = components
         self._calibration = calibration
@@ -89,6 +93,8 @@ class BusServer(Process):
         # Before connecting, so the bus's receive threads inherit it.
         if self._nice:
             set_niceness(self._nice, f"BusServer on {self._port}")
+        if self.core is not None:
+            os.sched_setaffinity(0, {self.core})
         bus = None
 
         try:

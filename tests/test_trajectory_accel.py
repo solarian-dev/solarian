@@ -169,6 +169,8 @@ def _pose_arm(max_accel=(0.5, 3.0)) -> ArmModule:
         max_accel=None if max_accel is None else list(max_accel),
         max_joint_accel=None,
         max_joint_speed=None,
+        splice_from="commanded",
+        pose_interpolation="linear",
     )
     module.interp = None
     module.last_waypoint_time = 0.0

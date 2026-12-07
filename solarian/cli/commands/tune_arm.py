@@ -40,6 +40,8 @@ from solarian.core.module_yaml import module_yaml_path, patch_actuator_fields
 #: an arm asked past its reach would be scored on the clipping, not the tracking.
 _REACH_TOL_M = 0.003
 _PARK_SPEED = 0.5
+#: How far (rad) any joint may be from the tuning pose once the arm returns to it.
+_RETURN_TOL_RAD = 0.05
 
 
 def _tuning_grid(module: ArmModule, joints: list[str]) -> tuple:
@@ -66,27 +68,46 @@ def _move_joints(module: ArmModule, q: list[float]) -> None:
     run_control_loop(module, module.last_waypoint_time - time.monotonic() + SETTLE_S)
 
 
-def _apply_gains(module: ArmModule, gains: dict[str, dict], q_center: list[float]) -> None:
-    """Put *gains* into force: park, torque off, write, bring the module up again, return.
+def _park(module: ArmModule, release: str) -> bool:
+    """Move to the arm's rest pose, where it can go limp; for an arm with none, wait for a hand on it.
 
-    Re-running the module's own bring-up rather than writing registers here is
-    what keeps the order right on every arm: each one already knows which of
-    its writes only take with the motors disabled, and how to enable holding.
+    Returns whether the arm parked itself.
     """
     rest = module.rest_joints()
-    if rest is not None:
-        _move_joints(module, [rest[name] for name in module.read_joints()])
-    else:
-        input("The motors will be released to take new gains. Support the arm, then press Enter...")
+    if rest is None:
+        input(f"{release} Support the arm, then press Enter...")
+        return False
+    _move_joints(module, [rest[name] for name in module.read_joints()])
+    return True
+
+
+def _apply_gains(module: ArmModule, gains: dict[str, dict], q_center: list[float]) -> None:
+    """Put *gains* into force: park, torque off, bring the module up again, return.
+
+    The bring-up writes each actuator's ``motor_params``. Re-running it rather
+    than writing registers here is what keeps the order right on every arm:
+    each one already knows which of its writes only take with the motors
+    disabled, and how to enable holding.
+    """
+    parked = _park(module, "The motors will be released to take new gains.")
     for name, params in gains.items():
         module.actuators[name].cfg.motor_params = params
     module.disable_torque()
-    module.apply_motor_params()
     module.initialize_hardware()
+    # A start_relaxed arm comes up limp; on the robot its next motion action
+    # energises it, but this drives the module directly.
+    if module.relaxed:
+        module.energise()
     time.sleep(SETTLE_S)
-    if rest is None:
+    if not parked:
         input("Gains written. Let go of the arm, then press Enter...")
     _move_joints(module, q_center)
+    off = max(abs(q - c) for q, c in zip(module.read_joints().values(), q_center))
+    if off > _RETURN_TOL_RAD:
+        raise RuntimeError(
+            f"The arm is {off:.2f} rad from where it tunes after taking new gains, "
+            "so it is not following; stopping rather than scoring a run it did not move in."
+        )
 
 
 def _run(module: ArmModule, path: TrackingPath, cfg) -> tuple:
@@ -128,12 +149,13 @@ class TuneArmCommand(BaseCommand):
     and jitter at rest (at most 0.1 deg). That is all it does without tune.
 
     With tune=true it sweeps the gains the motors' bus declares (Robstride:
-    loc_kp 40, 30, 20, 15, then spd_kp 6, 4; Feetech: P then D) on the joints
+    spd_kp 8, then loc_kp 30, 20, 15; Feetech: P then D) on the joints
     that failed, or on the worst one if none did. Each key is swept with the
     earlier ones held at their best. Between candidates the arm parks at its
     rest pose (or you hold it), the motors take the new gains with torque off,
-    and the arm returns. The candidate with the lowest shape plus a lag penalty
-    is written to each joint's motor_params in conf/modules/<arm>.yaml.
+    and the arm returns. The candidate with the lowest shape, plus penalties
+    for lag and for a tip that moves faster than commanded, is written to each
+    joint's motor_params in conf/modules/<arm>.yaml.
 
     A report with the plots of every run is written under reports/tune-arm/.
     """
@@ -170,19 +192,22 @@ class TuneArmCommand(BaseCommand):
             path = _reachable_path(module, center)
             if path is None:
                 print("The arm cannot follow even a half-size path from here. Place it nearer the middle of its reach.")
-                return
+            else:
+                gains = {name: dict(module.actuators[name].cfg.motor_params) for name in module.read_joints()}
+                trace, t_start, scored = _run(module, path, cfg)
+                runs.append(("current gains", {}, trace, t_start, scored))
+                _print("current gains", scored, module.name)
 
-            gains = {name: dict(module.actuators[name].cfg.motor_params) for name in module.read_joints()}
-            trace, t_start, scored = _run(module, path, cfg)
-            runs.append(("current gains", {}, trace, t_start, scored))
-            _print("current gains", scored, module.name)
+                if tune:
+                    best = self._sweep(module, path, cfg, q_center, gains, scored, runs)
+                    if best is not None:
+                        self._write(module, gains, best)
+            # Leaving module_running releases torque, which drops an arm held
+            # anywhere but on its stops.
+            _park(module, "Torque will be released.")
 
-            if tune:
-                best = self._sweep(module, path, cfg, q_center, gains, scored, runs)
-                if best is not None:
-                    self._write(module, gains, best)
-
-        self._report(module, out_dir, path, runs)
+        if path is not None:
+            self._report(module, out_dir, path, runs)
 
     def _sweep(self, module, path, cfg, q_center, gains, baseline, runs) -> dict[str, dict] | None:
         names = OmegaConf.select(cfg, "joints")

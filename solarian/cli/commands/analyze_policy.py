@@ -45,6 +45,9 @@ _RECORD_TIMEOUT_S = 10.0
 #: Round trip to the relay above which the clock offset is not trusted to a
 #: few milliseconds, and chunk timestamps with it.
 _CLOCK_RTT_S = 0.01
+#: The arm module fields that shape the motion a policy run commands.
+_ARM_SETTINGS = ("splice_from", "pose_interpolation", "max_speed", "max_accel", "max_joint_speed",
+                 "max_joint_accel", "action_latency", "receive_latency", "actuators")
 
 
 def load_skill_spec(skill: str) -> tuple[dict, dict]:
@@ -206,15 +209,17 @@ class _Session:
         self.run = run
         self.modules = {k: spec[k] for k in ("arm", "gripper") if spec.get(k)}
         self.session_name = f"analyze-policy_{skill}"
+        #: At rest_tool with torque cut, until the next move takes it again.
+        self.parked = False
 
     def __call__(self) -> None:
+        self._stop_other_skills()
         if "preflight" in self.stages:
             self.run.preflight = preflight(self.skill, self.spec)
             self.run.save(self.out_dir)
             print("\n".join(["", "Preflight:", *preflight_lines(self.run.preflight)]))
         if not {"tracking", "benchmark"} & set(self.stages):
             return
-        self._stop_other_skills()
         try:
             self._wait_for_robot_recording()
             if "tracking" in self.stages:
@@ -222,7 +227,7 @@ class _Session:
             if "benchmark" in self.stages:
                 self._benchmark()
         finally:
-            if self.c.running:
+            if self.c.running and not self.parked:
                 self._park()
 
     def _on_control(self, fn):
@@ -255,6 +260,7 @@ class _Session:
                                "or conf/robot.yaml sets recording.enabled: false")
 
     def _move(self, tool: str) -> None:
+        self.parked = False
         name = self._on_control(lambda: self.c.start_tool(tool, **self.modules))
         if not self._wait_until(lambda: not self.c.skill_active(name), _MOVE_TIMEOUT_S):
             self._on_control(lambda: self.c.stop_skill(name, reason="analyze-policy: move timed out"))
@@ -265,6 +271,7 @@ class _Session:
         print(f"\nParking {self.spec['arm']} with {tool} and cutting its torque.")
         self._move(tool)
         self._on_control(lambda: self.c.relax(*self.modules.values()))
+        self.parked = True
 
     def _recorded(self, kind: str, trial: int, task: str, body) -> EpisodeRef:
         """Run *body* inside one robot episode, and say which episode it was.
@@ -315,82 +322,44 @@ class _Session:
         self.run.save(self.out_dir)
 
     def _benchmark(self) -> None:
+        """One approach per trial, started and ended by the operator, who also judges it.
+
+        The operator ends the trial because only they know when the policy's
+        first approach is over. A policy left to retry succeeds nearly always,
+        so its retries would hide what a change did to the first approach. The
+        arm rests with torque off while they judge and reset the scene.
+        """
         trials = int(OmegaConf.select(self.cfg, "trials") or self.check.get("trials", 5))
-        trial_s = float(self.check.get("trial_s", 60.0))
         start_tool = self.check.get("start_tool", "home")
-        view_tool = self.check.get("view_tool", start_tool)
-        question = self.check.get("success")
-        agent = self.c.cfg.agent
-        monitor_cfg = agent.monitor if agent is not None else None
-        by_operator = bool(OmegaConf.select(self.cfg, "confirm")) or monitor_cfg is None or not question
         config = f"{self.skill}.yaml"
+
+        def attempt() -> None:
+            name = self._on_control(lambda: self.c.start_skill(self.c.tools[self.check["tool"]].build(config=config)))
+            _ask("The policy is running. Press Enter as soon as its first approach has succeeded or failed; "
+                 "do not let it retry. ")
+            self._on_control(lambda: self.c.stop_skill(name, reason="analyze-policy: the operator ended the trial"))
+            self._wait_until(lambda: not self.c.skill_active(name), 5.0)
+
         for trial in range(1, trials + 1):
-            if not self.c.running:
-                return
+            if not self.parked:
+                self._park()
             answer = _ask(f"\nTrial {trial} of {trials}: reset the scene ({self.check.get('object', 'the task')}), "
                           "then press Enter. s skips this trial, q stops. ")
-            if answer == "q":
+            if answer == "q" or not self.c.running:
                 return
             if answer == "s":
                 continue
             self._move(start_tool)
-            ref = self._recorded("trial", trial, f"analyze-policy {self.skill}: trial {trial}", lambda: self._run_skill(
-                lambda: self.c.tools[self.check["tool"]].build(config=config), trial_s))
-            self._move(view_tool)
-            time.sleep(1.0)
-            frame = self._wrist_frame()
-            if frame is not None:
-                from solarian.core.ai.agent.vision import encode_jpeg
-
-                ref.image = f"trial_{trial}.jpg"
-                (self.out_dir / ref.image).write_bytes(encode_jpeg(np.ascontiguousarray(frame.data)))
-            if frame is not None and monitor_cfg is not None and question:
-                ref.p_success = _verdict(monitor_cfg, frame, question, self.skill)
-                if ref.p_success is not None:
-                    ref.success = ref.p_success >= 0.5
-            if by_operator or ref.success is None:
-                ref = self._operator_verdict(ref)
-            print(f"Trial {trial}: {'success' if ref.success else 'failure' if ref.success is False else 'no verdict'}"
-                  + (f" (p {ref.p_success:.2f})" if ref.p_success is not None else ""))
+            if _ask("Press Enter to start the policy. q stops. ") == "q" or not self.c.running:
+                return
+            ref = self._recorded("trial", trial, f"analyze-policy {self.skill}: trial {trial}", attempt)
+            answer = ""
+            while answer not in ("y", "n"):
+                answer = _ask(f"Did trial {trial}'s first approach succeed? [y/n] ")
+            ref.success = answer == "y"
+            print(f"Trial {trial}: {'success' if ref.success else 'failure'}, {ref.duration_s:.0f} s.")
             self.run.episodes.append(ref)
             self.run.save(self.out_dir)
-
-    def _operator_verdict(self, ref: EpisodeRef) -> EpisodeRef:
-        model = "" if ref.success is None else f" The model says {'success' if ref.success else 'failure'}."
-        answer = _ask(f"Did trial {ref.trial} succeed?{model} [y/n, Enter keeps the model's] ")
-        if answer in ("y", "n"):
-            ref.success, ref.by_operator = answer == "y", True
-        return ref
-
-    def _wrist_frame(self):
-        camera = self.spec.get("camera")
-        if not camera:
-            return None
-        images, _ = self.c.agent_inputs()
-        return next((im for im in images if im.label.startswith(f"{camera}/")), None)
-
-
-def _verdict(monitor_cfg, frame, question: str, skill: str) -> float | None:
-    """The vision model's probability that *question* holds in *frame*; None if it would not say."""
-    from solarian.core.ai.agent.model import ImagePart
-    from solarian.core.ai.agent.monitor import MonitorEvidence, MonitorQuestion, make_monitor
-    from solarian.core.ai.agent.vision import make_view
-
-    view = make_view(frame, max_side=monitor_cfg.image_max_side, grid=False, overlays=False)
-    evidence = MonitorEvidence(
-        context=f"Task: {skill}. The robot has finished the task and moved its arm so the wrist camera sees the result.",
-        reference=[],
-        frames=[ImagePart(jpeg=view.jpeg, label=frame.label)],
-        data={},
-        cache_key=f"analyze-policy-{skill}",
-    )
-    try:
-        answers, _ = make_monitor(monitor_cfg).assess(evidence, [MonitorQuestion(name="success", instructions=question)])
-    except Exception:
-        logger.exception("The vision model could not judge the trial")
-        return None
-    answer = answers[0] if answers else None
-    return None if answer is None or answer.refused else answer.probability
 
 
 @CommandRegistry.register("analyze-policy", "controller")
@@ -400,18 +369,18 @@ class AnalyzePolicyCommand(BaseCommand):
     description = """
     Runs on the controller host with the robot, the relay and the policy server
     up. The skill's conf/skills yaml needs a check: block naming the controller
-    tool that runs it, the tools that move the arm to where a trial starts and to
-    where the wrist camera sees the result, and the vision model's success
-    question. Every run ends with the arm at rest_tool (default ground) and its
-    torque cut.
+    tool that runs it and the tool that moves the arm to where a trial starts.
+    Every run ends with the arm at rest_tool (default ground) and its torque
+    cut, and the     arm rests there between trials.
 
     preflight reads the configuration: calibrations, latencies, speed limits,
     clock sync, whether the policy server answers. tracking sends about 25 s of
     synthetic UMI-shaped chunks from where the policy runs, and scores how the
-    arm follows them. benchmark runs the policy for N trials: you reset the scene
-    before each, the arm moves to its view pose after, and the vision model from
-    the controller's agent.monitor judges the wrist frame (or you do, with
-    confirm=true or no monitor configured).
+    arm follows them. benchmark runs the policy for N trials of one approach
+    each: you reset the scene and press Enter, the arm goes to its start pose,
+    you press Enter to start the policy and again as soon as its first approach
+    has succeeded or failed, without letting it retry, then say whether it
+    succeeded.
 
     Each episode is recorded on the robot with its traces. The report goes to
     reports/analyze-policy/<skill>/<time>/: summary.md with what to do,
@@ -424,7 +393,6 @@ class AnalyzePolicyCommand(BaseCommand):
         "skill": "The policy's conf/skills file, without .yaml.",
         "stages": "A list of stages: preflight, tracking, benchmark (default: all three).",
         "trials": "Benchmark trials (default: the check block's trials, else 5).",
-        "confirm": "Ask you to confirm or override each verdict (default: false).",
         "disagreement": "Tracking test: average chunk-to-chunk disagreement in mm (default: 25).",
         "seed": "Tracking test: seed of the chunk offsets (default: 0).",
         "recordings": "Where the robot's sessions are on this host (default: recordings/robot).",
@@ -464,7 +432,8 @@ class AnalyzePolicyCommand(BaseCommand):
         out_dir = project_path("reports") / "analyze-policy" / skill / datetime.now().strftime("%Y-%m-%d_%H_%M_%S")
         run = Run(skill=skill, arm=spec["arm"], gripper=spec.get("gripper"),
                   gripper_field=str(check.get("gripper_field", spec.get("gripper_action_field", "gripper"))),
-                  object=str(check.get("object", "")))
+                  object=str(check.get("object", "")),
+                  settings={"skill": spec, "arm": {k: _module_field(spec["arm"], k) for k in _ARM_SETTINGS}})
         run.save(out_dir)
 
         log_level = getattr(logging, getattr(settings, "LOG_LEVEL", "INFO"), logging.INFO)

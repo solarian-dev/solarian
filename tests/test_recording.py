@@ -28,6 +28,7 @@ from solarian.core.controller import Controller
 from solarian.core.controller_gui import ControllerGUI
 from solarian.core.data import BoundingBoxData, ImageData, MaskData, PointData, PosData, TemperatureData
 from solarian.core.event import Event, EventType
+from solarian.core.execution import ExecutionMode
 from solarian.core.gripper_module import GripperModule
 from solarian.core.ik import CartesianIKActuator, MinkIK
 from solarian.core.observation import ModuleObs, Observation, SensorField
@@ -1372,9 +1373,9 @@ class _AffinityRobot(Robot):
         self._seal_thread = None
         self._record_request = 0
         self._all_cores = cores
-        self.modules = {"arm": SimpleNamespace(pid=11)}
+        self.modules = {"arm": SimpleNamespace(pid=11, core=None)}
         self._local_skills = {"cup": SimpleNamespace(pid=22)}
-        self._bus_servers = [SimpleNamespace(pid=33)]
+        self._bus_servers = [SimpleNamespace(pid=33, core=None)]
 
     def _start(self, task=None, skill=None, min_index=None, cameras=None):
         self.recorder.is_recording = True
@@ -1449,6 +1450,59 @@ def test_a_board_too_small_to_spare_a_core_keeps_all_of_them(monkeypatch):
     robot.start_recording(SimpleNamespace(data={"request": 1}), 0.0)
 
     assert seen == {}
+
+
+def test_an_open_episode_leaves_an_own_core_module_and_its_bus_server_alone(monkeypatch):
+    seen = _affinity_spy(monkeypatch)
+    Robot._instance = None
+    robot = _AffinityRobot([0, 1, 2, 3])
+    robot.modules["arm"].core = 2
+    robot.modules["camera"] = SimpleNamespace(pid=12, core=None)
+    robot._bus_servers[0].core = 2
+
+    robot.start_recording(SimpleNamespace(data={"request": 1}), 0.0)
+
+    assert seen == {os.getpid(): {0, 1}, 12: {0, 1}, 22: {0, 1}}
+
+
+def _own_core_robot(cores, *wanting):
+    robot = _AffinityRobot(cores)
+    robot.modules = {
+        name: SimpleNamespace(
+            name=name,
+            cfg=SimpleNamespace(own_core=name in wanting),
+            execution_mode=ExecutionMode.PROCESS,
+            core=None,
+        )
+        for name in ("left_arm", "right_arm", "camera")
+    }
+    return robot
+
+
+def test_an_own_core_module_gets_the_core_before_the_encoders(monkeypatch):
+    """The encoder confines itself to the last core of whatever it inherits."""
+    seen = _affinity_spy(monkeypatch)
+    Robot._instance = None
+    robot = _own_core_robot([0, 1, 2, 3], "left_arm")
+
+    robot._assign_own_cores()
+
+    assert robot.modules["left_arm"].core == 2
+    assert robot.modules["camera"].core is None
+    assert seen == {0: {0, 1, 3}}
+
+
+def test_a_host_without_a_core_to_spare_shares_them(monkeypatch, caplog):
+    seen = _affinity_spy(monkeypatch)
+    Robot._instance = None
+    robot = _own_core_robot([0, 1, 2, 3], "left_arm", "right_arm")
+
+    robot._assign_own_cores()
+
+    assert robot.modules["left_arm"].core == 2
+    assert robot.modules["right_arm"].core is None
+    assert "right_arm" in caplog.text
+    assert seen == {0: {0, 1, 3}}
 
 
 class _SealRobot(Robot):

@@ -112,6 +112,7 @@ def test_an_arm_traces_one_value_per_column():
     arm = _arm(max_joint_speed=1.0, gain=1.0)
     bus = _ik_bus(max_joint_speed=1.0)
     bus.read_ms = bus.solve_ms = bus.write_ms = float("nan")
+    bus.solve_iterations = 0
     arm.module_bus = SimpleNamespace(component_bus_by_port={"test": bus})
     arm.tick_ms = (float("nan"),) * 3
     columns = arm.trace_columns()
@@ -129,7 +130,9 @@ def test_an_arm_traces_one_value_per_column():
     arm.replans = 3
     arm.tick_ms = (0.1, 9.0, 4.0)
     bus.read_ms, bus.solve_ms, bus.write_ms = 3.5, 0.6, 7.0
+    bus.solve_iterations = 2
     row = dict(zip(columns, arm.trace_values()))
+    assert row["solve_iterations"] == 2.0
     assert row["cmd.z"] == pytest.approx(0.3)
     assert row["q_cmd.j"] == pytest.approx(0.01)
     assert row["q_meas.j"] == pytest.approx(0.004)
@@ -142,6 +145,15 @@ def test_an_arm_traces_one_value_per_column():
     bus._q_measured_times = np.array([time.monotonic() - 0.003])
     row = dict(zip(columns, arm.trace_values()))
     assert row["t"] - row["q_meas_t.j"] == pytest.approx(0.003, abs=5e-4)
+
+    # The row is stamped when the pose was sampled, before the solve and the
+    # write, and only on the tick that sampled it.
+    arm.commanded_at = time.monotonic() - 0.010
+    bus._q_measured_times = np.array([time.monotonic()])
+    row = dict(zip(columns, arm.trace_values()))
+    assert row["q_meas_t.j"] - row["t"] == pytest.approx(0.010, abs=5e-4)
+    row = dict(zip(columns, arm.trace_values()))
+    assert row["q_meas_t.j"] - row["t"] == pytest.approx(0.0, abs=5e-4)
 
 
 def test_movel_is_slowed_when_its_path_needs_a_faster_joint():

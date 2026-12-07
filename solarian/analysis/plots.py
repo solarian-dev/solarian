@@ -551,20 +551,18 @@ def section_html(section: Section) -> str:
     return f"<h3>{html.escape(section.title)}</h3><div class='about'>{section.about}</div>{figure}"
 
 
-def trial_html(sections: list[Section], videos: list[str], image: str = "", video_offset: float = 0.0) -> str:
+def trial_html(sections: list[Section], videos: list[str], video_offset: float = 0.0) -> str:
     """One episode's sections beside its camera videos, a playhead on every chart following playback.
 
     *video_offset* is the video time at chart time zero: a video's frame 0 is
-    the episode start, the charts' zero the start of their window. Without a
-    video, the *image* stands in for it.
+    the episode start, the charts' zero the start of their window.
     """
+    media = ""
     if videos:
         media = "".join(
             f"<video src='{html.escape(v)}' controls muted playsinline preload='metadata'></video>" for v in videos)
         media += ("<div class='clock'></div><p class='hint'>The red line on every chart is this moment of the video. "
                   "Click a point on a chart to jump there.</p>")
-    else:
-        media = f"<img src='{html.escape(image)}'>" if image else ""
     charts = "".join(section_html(s) for s in sections)
     return (f"<div class='trial' data-video-offset='{video_offset:.4f}'>"
             f"<div class='charts'>{charts}</div><div class='player'>{media}</div></div>")

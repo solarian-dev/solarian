@@ -99,6 +99,9 @@ class ArmModule(ActuatorModule):
     #: The pose this tick's control_step wrote; ``None`` while a joint
     #: trajectory drives the arm.
     commanded_pose = None
+    #: Monotonic time this tick's control_step sampled its trajectory at;
+    #: ``None`` on a tick that wrote nothing.
+    commanded_at = None
 
     def __init__(
         self,
@@ -668,7 +671,7 @@ class ArmModule(ActuatorModule):
         assert self.interp is not None
         if times[0] <= self.last_waypoint_time:
             self.replans += 1
-            if self._fell_behind(t_now):
+            if self.cfg.splice_from == "measured" or self._fell_behind(t_now):
                 # Replacing the unused tail of a previous chunk. The trim in
                 # schedule_waypoint continues from the commanded pose, as UMI
                 # does; restarting from the measured one while the arm follows
@@ -679,6 +682,7 @@ class ArmModule(ActuatorModule):
                 self.reseeds += 1
                 self.interp = None
                 self._ensure_pose_interpolator(t_now)
+        start_velocity = self.interp.velocity(t_now)
         self.interp = self.interp.schedule_waypoints(
             poses,
             times,
@@ -686,6 +690,8 @@ class ArmModule(ActuatorModule):
             last_waypoint_time=self.last_waypoint_time,
             **self._pose_speed_kwargs(),
         )
+        if self.cfg.pose_interpolation == "cubic":
+            self.interp = self.interp.cubic(start_velocity)
         self.last_waypoint_time = times[-1]
 
     def _write_pose(self, pose: np.ndarray) -> None:
@@ -933,6 +939,7 @@ class ArmModule(ActuatorModule):
         t = time.monotonic()
         self._release_finished_exclusive_move(t)
         self.commanded_pose = None
+        self.commanded_at = t
         if self._joint_interp is not None:
             self._write_joints_rad(self._joint_interp(t))
             return
@@ -976,11 +983,19 @@ class ArmModule(ActuatorModule):
             "read_ms",
             "solve_ms",
             "write_ms",
+            "solve_iterations",
         ]
 
     def trace_values(self) -> list[float]:
-        """Synced time, the pose commanded this tick, the joints IK wrote and read,
-        the synced time each read joint arrived, and where the tick's time went.
+        """The synced time the tick's trajectory was sampled at, the pose commanded
+        this tick, the joints IK wrote and read, the synced time each read joint
+        arrived, and where the tick's time went. The IK iteration count tells a
+        slow solve that did more work from one that waited for the CPU.
+
+        The row's time is when the pose was sampled, not when the row is
+        written: the IK solve and bus write between the two take 4 to 15 ms on
+        a Raspberry Pi, which would put the commanded path off by that much at
+        every tick. A tick that wrote nothing is stamped now.
 
         The pose is NaN while a joint trajectory drives the arm, and the joints
         and bus times are NaN on a module with no Cartesian actuators. Arrival
@@ -995,12 +1010,16 @@ class ArmModule(ActuatorModule):
         q_cmd = bus.last_joint_command if bus is not None else None
         q_meas = bus.measured_joints if bus is not None else None
         q_meas_mono = bus.measured_joint_times if bus is not None else None
-        now = synced_time()
+        now, mono = synced_time(), time.monotonic()
+        sampled = mono if self.commanded_at is None else self.commanded_at
+        # Cleared so a relaxed tick, which runs no control_step, is not stamped
+        # with the last one's time.
+        self.commanded_at = None
         q_meas_t = unset
         if q_meas_mono is not None:
-            q_meas_t = (now - (time.monotonic() - q_meas_mono)).tolist()
+            q_meas_t = (now - (mono - q_meas_mono)).tolist()
         return [
-            now,
+            now - (mono - sampled),
             *pose,
             *(q_cmd.tolist() if q_cmd is not None else unset),
             *(q_meas.tolist() if q_meas is not None else unset),
@@ -1009,7 +1028,11 @@ class ArmModule(ActuatorModule):
             float(self.replans),
             float(self.reseeds),
             *self.tick_ms,
-            *((bus.read_ms, bus.solve_ms, bus.write_ms) if bus is not None else [float("nan")] * 3),
+            *(
+                (bus.read_ms, bus.solve_ms, bus.write_ms, float(bus.solve_iterations))
+                if bus is not None
+                else [float("nan")] * 4
+            ),
         ]
 
     @action_handler(ActionType.HOLD_SAFE)

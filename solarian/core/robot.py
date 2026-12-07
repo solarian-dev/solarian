@@ -516,6 +516,10 @@ class Robot(EventHost, ABC):
                 calibration=all_calibration or None,
                 server_conns={n: p[0] for n, p in pipes.items()},
                 nice=min(self.modules[n].cfg.nice for n in module_names),
+                core=next(
+                    (self.modules[n].core for n in module_names if self.modules[n].core is not None),
+                    None,
+                ),
             )
             server.start()
             server.ready_event.wait(timeout=30)
@@ -1337,6 +1341,37 @@ class Robot(EventHost, ABC):
             height, width = sensor_cfg.archive_height, sensor_cfg.archive_width
         return int(height), int(width), 3
 
+    def _assign_own_cores(self) -> None:
+        """Give each ``own_core`` module a core, and move this process off them.
+
+        Runs before anything forks, so every process and thread started after
+        inherits the narrowed set; an own-core module and the bus server on
+        its port pin themselves to its core as they start.
+        """
+        wanting = [
+            module for module in self.modules.values()
+            if module.cfg.own_core and module.execution_mode is not ExecutionMode.INLINE
+        ]
+        if not wanting or not self._all_cores:
+            return
+        # The last core is the encoder's, and the rest of the robot needs two.
+        free = self._all_cores[2:-1]
+        for module in wanting:
+            if not free:
+                logger.warning(
+                    "Module '%s' asks for a core of its own, but %d cores leave none to "
+                    "spare: the encoder keeps one and the rest of the robot needs two. "
+                    "It shares them.",
+                    module.name,
+                    len(self._all_cores),
+                )
+                continue
+            module.core = free.pop()
+            logger.info("Module '%s' runs on core %d of its own", module.name, module.core)
+        owned = {module.core for module in wanting if module.core is not None}
+        if owned:
+            os.sched_setaffinity(0, [core for core in self._all_cores if core not in owned])
+
     def _reserve_encoder_core(self) -> None:
         """Keep the control path off the core the encoder pins itself to.
 
@@ -1349,18 +1384,23 @@ class Robot(EventHost, ABC):
         Re-applied whenever a skill starts, because a skill launched after
         the episode opened was forked with the reservation already in place
         on the parent but is not in ``_local_skills`` at that point.
+
+        A process on a core of its own (``own_core``) is left where it is,
+        and nothing else is moved onto that core.
         """
+        owned = {module.core for module in self.modules.values() if module.core is not None}
+        shared = [core for core in self._all_cores if core not in owned]
         # Below three cores, taking one away costs the control path more than
         # the encoder's migrations do. Matches VideoWriter's own threshold.
-        if len(self._all_cores) < 3:
+        if len(shared) < 3:
             return
         _, recording, *_ = self._recording_snapshot()
-        cores = set(self._all_cores[:-1] if recording else self._all_cores)
+        cores = set(shared[:-1] if recording else shared)
         pids = [
             os.getpid(),
-            *(module.pid for module in self.modules.values()),
+            *(module.pid for module in self.modules.values() if module.core is None),
             *(skill.pid for skill in self._local_skills.values()),
-            *(srv.pid for srv in self._bus_servers),
+            *(srv.pid for srv in self._bus_servers if srv.core is None),
         ]
         # Affinity is a thread property, and passing a process id moves only
         # that process's main thread. That is the one that matters in each
@@ -1506,6 +1546,7 @@ class Robot(EventHost, ABC):
                 module._status_mp_q = status_mp_q
                 module.disconnect()
 
+            self._assign_own_cores()
             if self.is_sim:
                 # The single MuJoCo world server (started in connect()) is the
                 # sole "bus server"; no hardware ports to share.

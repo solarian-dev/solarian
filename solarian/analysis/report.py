@@ -12,7 +12,7 @@ import json
 import logging
 import math
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 
@@ -40,6 +40,7 @@ COMPARE_KEYS = (
     ("policy_median.arm.target_jerk_rms", "Policy: commanded pose jerk RMS (m/s^3)"),
     ("policy_median.arm.splice.replan_step_mm_max", "Policy: largest jump at a new chunk (mm)"),
     ("policy_median.policy.obs_age_ms_p50", "Policy: observation age (ms)"),
+    ("policy_median.policy.model_ms_p50", "Policy: model time (ms)"),
     ("policy_median.policy.disagreement_mm_p50", "Policy: chunk disagreement (mm)"),
     ("policy_median.policy.seam_mm_p50", "Policy: disagreement at the seam (mm)"),
     ("policy_median.gripper.delay_ms", "Policy: gripper delay (ms)"),
@@ -55,14 +56,10 @@ class EpisodeRef:
     episode: int | None
     robot_dir: str | None = None
     trial: int = 0
+    #: The operator's verdict on the trial's first and only approach.
     success: bool | None = None
-    #: The vision model's probability that the trial succeeded.
-    p_success: float | None = None
-    #: Whether the operator decided the verdict rather than the model.
-    by_operator: bool = False
+    #: From the policy's start to the operator ending the trial.
     duration_s: float = float("nan")
-    #: The wrist frame the verdict was made on, relative to the report.
-    image: str | None = None
     note: str = ""
 
 
@@ -77,6 +74,9 @@ class Run:
     object: str = ""
     started: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     preflight: list[dict] = field(default_factory=list)
+    # The skill's yaml and the arm's motion settings as the run began: what
+    # compare lists beside the metrics, so a change is read with its cause.
+    settings: dict = field(default_factory=dict)
     episodes: list[EpisodeRef] = field(default_factory=list)
 
     def save(self, out_dir: Path) -> None:
@@ -86,7 +86,9 @@ class Run:
     @classmethod
     def load(cls, out_dir: Path) -> "Run":
         raw = json.loads((out_dir / RUN_FILE).read_text())
-        raw["episodes"] = [EpisodeRef(**e) for e in raw.get("episodes", [])]
+        # Older runs also filed the vision model's verdict and the wrist frame it judged.
+        known = {f.name for f in fields(EpisodeRef)}
+        raw["episodes"] = [EpisodeRef(**{k: v for k, v in e.items() if k in known}) for e in raw.get("episodes", [])]
         return cls(**raw)
 
 
@@ -271,6 +273,7 @@ def build_report(out_dir: Path, recordings: Path, fk: Kinematics | None = None) 
         "object": run.object,
         "started": run.started,
         "preflight": run.preflight,
+        "settings": run.settings,
         "benchmark": {
             "trials": len(trials), "judged": len(judged), "successes": successes,
             "rate": successes / len(judged) if judged else float("nan"), "ci95": [lo, hi],
@@ -383,14 +386,14 @@ def summary_lines(metrics: dict, recordings: Path | None = None) -> list[str]:
             lines += [f"{bench['successes']} of {bench['judged']} trials succeeded "
                       f"(95% interval {_fmt(lo, '.0%')} to {_fmt(hi, '.0%')}).", ""]
         lines += [
-            "| trial | verdict | p | by | s | shape | tip ratio | obs age ms | disagreement mm |",
-            "|---|---|---|---|---|---|---|---|---|",
+            "| trial | verdict | s | shape | tip ratio | obs age ms | disagreement mm |",
+            "|---|---|---|---|---|---|---|",
         ]
         for t in metrics["trials"]:
             m = t["metrics"]
             verdict = "-" if t["success"] is None else ("success" if t["success"] else "failure")
             lines.append(
-                f"| {t['trial']} | {verdict} | {_fmt(t['p_success'])} | {'operator' if t['by_operator'] else 'model'} "
+                f"| {t['trial']} | {verdict} "
                 f"| {_fmt(t['duration_s'], '.0f')} | {_fmt(m.get('arm', {}).get('worst_shape'))} "
                 f"| {_fmt(m.get('arm', {}).get('tip', {}).get('ratio'))} "
                 f"| {_fmt(m.get('policy', {}).get('obs_age_ms_p50'), '.0f')} "
@@ -463,8 +466,6 @@ def _write_html(path: Path, run: Run, lines: list[str], scored: list[tuple[Episo
         verdict = "" if ref.success is None else (": success" if ref.success else ": failure")
         parts.append(f"<h2>{label}{verdict}</h2>")
         if s.arm is None or not len(s.arm):
-            if ref.image:
-                parts.append(f"<img src='{html.escape(ref.image)}' style='max-width:480px'>")
             parts.append(f"<p>{html.escape(s.metrics.get('missing', 'no arm trace'))}</p>")
             continue
         t0, t1 = float(s.arm.t[0]), float(s.arm.t[-1])
@@ -481,7 +482,7 @@ def _write_html(path: Path, run: Run, lines: list[str], scored: list[tuple[Episo
                                            policy=s.policy))
         for section in sections:
             section.figure.update_xaxes(range=[0, t1 - t0])
-        parts.append(trial_html(sections, videos=s.videos, image=ref.image,
+        parts.append(trial_html(sections, videos=s.videos,
                                 video_offset=t0 - s.start_ts if s.start_ts is not None else 0.0))
     path.write_text(html_page(f"analyze-policy {run.skill}", parts), encoding="utf-8")
 
@@ -495,4 +496,24 @@ def compare(before: dict, after: dict) -> list[str]:
         a, b = lookup(before, key), lookup(after, key)
         change = b - a if math.isfinite(a) and math.isfinite(b) else float("nan")
         lines.append(f"| {label} | {_fmt(a)} | {_fmt(b)} | {_fmt(change, '+.2f')} |")
+
+    # Reports from before settings were recorded have none to line up.
+    old, new = _settings(before.get("settings", {})), _settings(after.get("settings", {}))
+    if old or new:
+        changed = [k for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)]
+        lines += ["", "| setting | before | after |", "|---|---|---|"]
+        lines += [f"| {k} | {old.get(k, 'default')} | {new.get(k, 'default')} |" for k in changed]
+        if not changed:
+            lines.append("| (none changed) | | |")
     return lines
+
+
+def _settings(d: dict, prefix: str = "") -> dict[str, str]:
+    """*d*'s leaves as ``a.b.c: value`` text; a None leaf is a setting left at its default."""
+    flat = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            flat.update(_settings(v, f"{prefix}{k}."))
+        elif v is not None:
+            flat[f"{prefix}{k}"] = json.dumps(v, default=_json_default) if isinstance(v, (list, tuple)) else str(v)
+    return flat

@@ -304,7 +304,9 @@ Treating them as alternatives instead silently discards whichever part the survi
 
 ## Keeping the control loop on time
 
-Every number on this page assumes the module ticks at its `frequency`. On a Raspberry Pi running two arms, two cameras and their previews, it often doesn't: a tick that starts late reads late and writes late, and the delay it adds isn't constant, so `action_latency` can't absorb it. [`analyze-policy`](/docs/commands#analyze-policy)'s tracking stage reports these as late ticks. Two host settings remove most of them.
+Every number on this page assumes the module ticks at its `frequency`. On a Raspberry Pi running two arms, two cameras and their previews, it often doesn't: a tick that starts late reads late and writes late, and the delay it adds isn't constant, so `action_latency` can't absorb it. [`analyze-policy`](/docs/commands#analyze-policy)'s tracking stage reports these as late ticks. The settings below remove most of them.
+
+**A frequency the loop can hold.** A loop that can't finish its work in one period never sleeps: each tick starts the moment the last one ends, so ticks come as unevenly as that work does. The arm trace's `read_ms`, `solve_ms` and `write_ms` columns, with `drain_ms`, `observe_ms` and `step_ms`, show where a tick's time goes. Pick a `frequency` whose period is above their usual sum. On an EDULITE A3 driven by IK on a Raspberry Pi 5, that is 60 Hz, not 90.
 
 **The CPU governor.** The default `ondemand` governor lowers the clock between ticks, and each tick then runs slowly while it ramps back up. `performance` keeps the clock at full speed. The robot logs a warning at start when the governor is anything else. To set it at every boot:
 
@@ -327,7 +329,7 @@ sudo systemctl enable --now cpu-performance.service
 **The module's priority.** `nice` runs a module's process, and the bus server on its port, ahead of everything else on the host, such as the camera previews. Lower is earlier, from -20 to 19:
 
 ```yaml {{ title: 'conf/modules/left_arm.yaml' }}
-frequency: 90
+frequency: 60
 nice: -10
 ```
 
@@ -338,6 +340,14 @@ raul - nice -10
 ```
 
 Here `raul` is the user that runs `solarian run-robot`.
+
+**A core of its own.** Niceness decides who runs first on a core, but a tick still waits while another process finishes its time slice there. `own_core` runs the module's process, and the bus server on its port, on a core nothing else is scheduled on:
+
+```yaml {{ title: 'conf/modules/left_arm.yaml' }}
+own_core: true
+```
+
+It takes the second-to-last core, as the video encoder keeps the last one while recording, and only on a host with four or more cores. Only one module gets it on a four-core Raspberry Pi. Any other module that asks shares the remaining cores and logs a warning saying so.
 
 ## Verifying the result
 

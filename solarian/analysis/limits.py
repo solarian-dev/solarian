@@ -38,7 +38,7 @@ class Check:
 
 
 #: A fix may name ``{arm}`` and ``{joint}``, the joint that rang worst.
-_LOWER_GAIN = ("Lower {joint}'s position-loop gain: "
+_TUNE_GAINS = ("Damp or soften {joint}: "
                "`solarian tune-arm tune=true 'joints=[{joint}]'` on the robot host, picking {arm}")
 _OVERRUN = ("The arm's tick work is longer or less even than its period, so it updates as fast as the "
             "work allows and unevenly: see which phase dominates under Arm tick work below, compare "
@@ -48,7 +48,7 @@ _OVERRUN = ("The arm's tick work is longer or less even than its period, so it u
 SHAPE = Limit(
     "moving.worst_shape", 0.7,
     "Ringing on the worst joint (fast error after its delay, over fast commanded motion)",
-    _LOWER_GAIN,
+    _TUNE_GAINS,
 )
 REST_JITTER = Limit(
     # Three times what every healthy setting held at.
@@ -82,7 +82,7 @@ POLICY_LIMITS = (
     Limit(
         "arm.worst_shape", 0.7,
         "Ringing on the worst joint during the policy",
-        _LOWER_GAIN,
+        _TUNE_GAINS,
     ),
     Limit(
         "arm.tip.ratio", 2.5,
@@ -102,7 +102,8 @@ POLICY_LIMITS = (
         "policy.disagreement_mm_p50", 15.0,
         "Disagreement between consecutive chunks where they overlap (mm)",
         "The policy changes its mind every chunk, and the arm is switched onto each new mind: "
-        "try the smoothing routes and judge each with `solarian analyze-policy 'compare=[<before>,<after>]'`",
+        "try the smoothing settings one at a time (`solarian docs show policy_readiness`, Smooth the chunks) "
+        "and judge each with `solarian analyze-policy 'compare=[<before>,<after>]'`",
     ),
     Limit(
         "arm.joint_speed_bound_pct", 5.0,

@@ -278,6 +278,13 @@ class ModuleConfig(BaseModel):
     #: https://solarian.dev/docs/latency. A module run inline keeps its host's.
     nice: int = Field(default=0, ge=-20, le=19)
 
+    #: Run the module's process, and the bus server on its port, on a CPU
+    #: core nothing else is scheduled on. Niceness decides who runs first on
+    #: a core; this keeps the loop from waiting for one at all. Takes the
+    #: second-to-last core, as the video encoder has the last, and only on a
+    #: host with four or more. A module run inline keeps its host's cores.
+    own_core: bool = False
+
     #: Operator-chosen home (normalized joint values), written by ``solarian calibrate``.
     #: Skill poses like ``move.yaml`` ``home`` are a separate vocabulary.
     home: dict[str, float] = {}
@@ -304,6 +311,17 @@ class ModuleConfig(BaseModel):
     #: Cartesian moves are slowed so no joint has to. ``None`` leaves joints
     #: unlimited and ``moveJ`` at the speed its caller names.
     max_joint_speed: float | None = None
+    #: Where an arm's trajectory restarts when scheduled waypoints replace the
+    #: unused tail of earlier ones. ``commanded`` continues from the pose it
+    #: was commanding, as UMI does, and restarts from the measured pose only
+    #: once the arm has stopped following; ``measured`` always restarts there,
+    #: which steps the command back by the arm's tracking lag on every chunk.
+    splice_from: Literal["commanded", "measured"] = "commanded"
+    #: How an arm's trajectory passes through scheduled waypoints. ``linear``
+    #: is a straight segment between each pair, so velocity steps at every
+    #: waypoint; ``cubic`` is a curve through the same waypoints whose velocity
+    #: is continuous, starting from the velocity the arm already has.
+    pose_interpolation: Literal["linear", "cubic"] = "linear"
     #: Seconds between commanding a motion and the hardware performing it.
     #: The mirror of :attr:`receive_latency`: that one moves a timestamp
     #: backwards, this one moves a target time earlier, so a waypoint has to be

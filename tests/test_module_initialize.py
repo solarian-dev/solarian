@@ -19,7 +19,11 @@ def test_robot_initializes_only_the_modules_it_drives_itself():
 
 def _worker(**attrs):
     module = MagicMock(
-        _status_mp_q=None, _log_queue=None, _module_obs_cls=None, _clock_sync_connection=None
+        _status_mp_q=None,
+        _log_queue=None,
+        _module_obs_cls=None,
+        _clock_sync_connection=None,
+        core=None,
     )
     module.get_calibration.return_value = {}
     for key, value in attrs.items():

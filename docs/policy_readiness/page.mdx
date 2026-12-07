@@ -1,7 +1,7 @@
 export const metadata = {
   title: 'Policy Readiness',
   description:
-    'Check that an arm, gripper, camera and learned policy work together before trusting a success rate: analyze-policy runs a configuration preflight, a tracking test on synthetic policy-shaped chunks and benchmark trials judged by a vision model, then writes a report that ends with what to fix. tune-arm tunes motor gains until tracking passes.',
+    'Check that an arm, gripper, camera and learned policy work together before trusting a success rate: analyze-policy runs a configuration preflight, a tracking test on synthetic policy-shaped chunks and benchmark trials you start, end and judge, then writes a report that ends with what to fix. tune-arm tunes motor gains until tracking passes.',
 }
 
 # Policy Readiness
@@ -15,31 +15,23 @@ The checks are written for UMI-style policies, which plan a chunk of waypoints e
 - The arm, gripper and camera are calibrated, and `calibrate-arm`, `calibrate-gripper` and `calibrate-camera-latency` have written their latencies. The preflight stage checks each one, so a missing one shows up in the report.
 - The robot, the relay and the policy server are running.
 - The robot records traces with every episode, which it does unless `conf/robot.yaml` sets `recording.trace: false`.
-- For the vision model's verdicts, `conf/controller.yaml` configures `agent.monitor` (see [AI Agentic Controller](/docs/agentic_controller)). Without one, you judge each trial yourself.
 
 ## Describe the check in the skill's config
 
-The command reads a `check:` block from the policy's skill config. Its tools are entries of your controller's `tools`. `tool` runs the policy and is started with `config=<this file>`. `start_tool`, `view_tool` and `rest_tool` move the arm and are started with the file's `arm` and `gripper`. `rest_tool`, `ground` unless you name another, moves the arm to where it rests with torque off: the command ends every run there, cuts the arm's and gripper's torque so their motors stop heating, and the next motion command takes it again.
+The command reads a `check:` block from the policy's skill config. Its tools are entries of your controller's `tools`. `tool` runs the policy and is started with `config=<this file>`. `start_tool` and `rest_tool` move the arm and are started with the file's `arm` and `gripper`. `rest_tool`, `ground` unless you name another, moves the arm to where it rests with torque off: the arm rests there between trials and at the end of every run, with the arm's and gripper's torque cut so their motors stop heating, and the next motion command takes it again.
 
 ```yaml {{ title: 'conf/skills/cup_arrange_left_arm.yaml' }}
 # ... the policy server, arm, gripper and camera ...
 
 check:
   tool: cup_arrange
-  # Where each trial starts, and where the wrist camera sees the result.
+  # Where each trial starts.
   start_tool: home
-  view_tool: home
-  # Where the arm rests with torque off once the run ends.
+  # Where the arm rests with torque off between trials and once the run ends.
   rest_tool: ground
   trials: 5
-  # Seconds a trial may run before it is stopped.
-  trial_s: 60
   # Always the same objects, so trials compare across days.
   object: the espresso cup and saucer
-  # Asked of the wrist frame from view_tool.
-  success: >-
-    Is the espresso cup standing upright on the saucer, resting in it rather
-    than on its rim, with its handle pointing to the left of the image?
 ```
 
 Use a physical object that never changes, such as a 3D-printed one, so that a success rate from today compares with one from next week.
@@ -54,7 +46,7 @@ It opens the controller as `run-controller` does, and runs three stages. `stages
 
 1. **Preflight** moves nothing. It checks that the joints are calibrated and that the latencies and speed limits have been measured. It also checks clock sync with the relay and whether the policy server answers, and notes which joints have tuned `motor_params`.
 2. **Tracking** moves the arm to `start_tool`, then sends about 25 seconds of synthetic chunks from wherever the policy runs. Like a UMI policy's, they arrive as a new 16-step plan every second, anchored 600 ms in the past, each 25 mm off the last. The path holds still, sweeps a lifted figure-eight with a wrist twist, then dashes between four corners and stops at each. No policy and no scene are involved, so this stage measures the arm and the link alone.
-3. **Benchmark** runs `trials` trials. Before each one you reset the scene and press Enter. The arm goes to `start_tool`, and the policy runs while the robot records, until it finishes or `trial_s` runs out. The arm then goes to `view_tool`, and the vision model answers `success` from the wrist frame. Add `confirm=true` to confirm or override each verdict.
+3. **Benchmark** runs `trials` trials, each one approach at the task. With the arm resting, you reset the scene and press Enter. The arm goes to `start_tool`, and you press Enter again to start the policy. It runs while the robot records, until you press Enter as soon as its first approach has succeeded or failed. Then you answer whether that approach succeeded, and the arm goes back to rest while you reset for the next trial. Do not let the policy retry, and do not put the objects back for it: a policy that retries until it succeeds nearly always does, and the success rate then hides what a change did to the first approach. `s` at the reset prompt skips a trial, and `q` at either prompt ends the benchmark.
 
 Each stage's episode is recorded on the robot, and filed in the report's `run.json`.
 
@@ -102,7 +94,10 @@ When tracking fails on shape, tip ratio or rest jitter, and its ticks are not la
 solarian tune-arm tune=true
 ```
 
-Place the arm where the task works. `tune-arm` runs the same tracking test with the module driven directly, then sweeps the gains the motors' bus declares on the joints that failed: for Robstride, `loc_kp` 40, 30, 20 and 15, then `spd_kp` 6 and 4. Between candidates the arm parks at its rest pose while the motors take the new gains with torque off. It writes the candidate with the lowest shape plus a lag penalty into each tuned joint's `motor_params`. Lowering a gain always lowers the shape and always adds lag, and the penalty stops the sweep from choosing an arm that is clean but late. See [`tune-arm`](/docs/commands#tune-arm).
+Place the arm where the task works. `tune-arm` runs the same tracking test with the module driven directly, then sweeps the gains the motors' bus declares on the joints that failed: for Robstride, `spd_kp` 8, then `loc_kp` 30, 20 and 15. Between candidates the arm parks at its rest pose while the motors take the new gains with torque off. It writes the candidate with the lowest cost into each tuned joint's `motor_params`. The cost is the shape plus two penalties:
+
+- **Lag.** Lowering a gain always lowers the shape and always adds lag, and this penalty stops the sweep from choosing an arm that is clean but late.
+- **A tip that moves faster than commanded.** A stiffer joint can buy a slightly better shape with exactly the wiggle that misses a handle, and this penalty stops the sweep from choosing it. See [`tune-arm`](/docs/commands#tune-arm).
 
 Then run `analyze-policy` again.
 
@@ -114,7 +109,70 @@ When you try something that should make the motion smoother, run the report befo
 solarian analyze-policy 'compare=[<before folder>,<after folder>]'
 ```
 
-It prints the success rate, both tests' shape and tip ratio, jerk, the largest jump at a new chunk, observation age and chunk disagreement side by side, and writes them to the after folder's `compare.md`.
+It prints the success rate, both tests' shape and tip ratio, jerk, the largest jump at a new chunk, observation age, model time and chunk disagreement side by side, and writes them to the after folder's `compare.md`. Below them it lists every setting that differs between the two runs, from the skill's config and the arm's module config, so each change in the numbers is read next to what caused it.
+
+## Smooth the chunks
+
+When tracking passes and chunk disagreement fails, the arm is following well and the policy is changing its mind. Each of these settings is off by default, which is UMI's own behaviour. Turn on one at a time, then judge it with `compare`.
+
+Two belong to the arm and act on every chunk it is sent, whatever produced it:
+
+```yaml {{ title: 'conf/modules/left_arm.yaml' }}
+# ... the actuators, speed limits and latencies ...
+
+# commanded continues each new chunk from the pose the arm was being sent;
+# measured restarts from the measured pose, a step back by the tracking lag.
+splice_from: commanded
+# cubic passes through the same waypoints with no velocity step at each one,
+# starting from the velocity the arm already has.
+pose_interpolation: linear
+```
+
+`splice_from: commanded` is already the default. `measured` is there to show what it saves.
+
+The rest belong to a UMI skill, under `smoothing:` in its config:
+
+```yaml {{ title: 'conf/skills/cup_arrange_left_arm.yaml' }}
+# ... the policy server, arm, gripper and camera ...
+
+smoothing:
+  # Seconds over which the arm eases from the schedule already sent onto a new chunk.
+  chunk_blend_s: 0.0
+  # Real-time chunking: generate each chunk to agree with the one executing.
+  rtc: off
+  rtc_beta:
+  # Sample this many chunks and keep the one closest to the one executing.
+  candidates: 1
+  # episode starts every chunk of an episode from the same noise.
+  noise: fresh
+  # Fewer denoising steps cut model time; empty keeps the server's.
+  num_inference_steps:
+  # Send images as bytes, a quarter of the payload, identical to the policy.
+  uint8_images: false
+```
+
+| Setting | What it changes | What it costs |
+|---|---|---|
+| `chunk_blend_s` | Starts each new chunk from the pose and speed the old schedule has there, and eases onto it over this many seconds along a minimum-jerk curve. It needs no overlap between chunks, so it works when the old schedule ends a waypoint after the new one takes over; 0.4 to 0.5 s is a place to start | For that long the arm is up to the chunks' disagreement away from the newest plan |
+| `pose_interpolation: cubic` | Removes the velocity step at each waypoint and at each splice | The path between waypoints is curved, and can swing slightly past a sharp corner |
+| `num_inference_steps`, `uint8_images` | Make each chunk's observation younger | Fewer steps can blur the actions; compare the success rate |
+| `noise: episode` | Consecutive chunks start from the same noise, so they differ where the scene did | Nothing |
+| `rtc` | The server makes the chunk's first steps agree with what the arm is executing. `soft` and `hard` steer the sampler by guidance, as the paper does; `inpaint` writes the executing schedule into each denoising step instead | Model time, for guidance through each step; none for `inpaint` |
+| `candidates` | The server samples several chunks and keeps the one closest to the last | GPU batch time |
+
+`steps_per_inference` is the other half of observation age: fewer steps between inferences mean a newer plan more often. Try 6 to 8 once the model time allows it.
+
+The last three act on the policy server, and need one that lists them. The skill stops at setup when its server does not.
+
+### Check a server setting offline first
+
+Whether `rtc`, `candidates` or `noise` make consecutive chunks agree can be measured without the arm. Record one policy run with `dump_policy_obs: <folder>` in the skill's config. That writes one `.npz` per inference, in a timestamped folder under it on the host the skill runs on. Then, with the policy server running:
+
+```bash
+solarian umi-replay-chunks <folder>/<time> --server http://localhost:8001
+```
+
+It sends the recorded observations again, in order, once per setting, each chunk asked to agree with the schedule the ones before it left, and to arrive as late as it did in the run. It prints each setting's disagreement and seam against the first. Only a setting that lowers the seam here is worth trying on the robot. A model that guidance cannot move shows it here as `rtc=soft` scoring like the baseline; try `rtc=inpaint`. See [`umi-replay-chunks`](/docs/commands#umi-replay-chunks).
 
 ## Analyse any recorded episode
 
