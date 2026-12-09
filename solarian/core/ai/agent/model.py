@@ -199,6 +199,9 @@ class AnthropicClient(ModelClient):
         ]
         if tool_defs:
             tool_defs[-1] = {**tool_defs[-1], "cache_control": {"type": "ephemeral"}}
+        if self.cfg.web_search:
+            # First, so the cache breakpoint stays on the last tool.
+            tool_defs.insert(0, {"type": "web_search_20250305", "name": "web_search", "max_uses": 3})
         kwargs: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.cfg.max_tokens,
@@ -246,6 +249,8 @@ class OpenAIChatClient(ModelClient):
 
     def __init__(self, cfg: ModelEndpointConfig):
         super().__init__(cfg)
+        if cfg.web_search:
+            raise ValueError("web_search needs provider openai_responses or anthropic; chat completions has none")
         import openai
 
         self._client = openai.OpenAI(
@@ -431,6 +436,8 @@ class OpenAIResponsesClient(ModelClient):
                 for t in tools
             ],
         }
+        if self.cfg.web_search:
+            kwargs["tools"].append({"type": "web_search"})
         if self.cfg.reasoning_effort:
             kwargs["reasoning"] = {"effort": self.cfg.reasoning_effort}
         response = self._client.responses.create(**kwargs)

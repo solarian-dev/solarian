@@ -36,6 +36,7 @@ from __future__ import annotations
 import logging
 import queue
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import Queue as MpQueue
 from typing import Any, Callable, Mapping
@@ -69,6 +70,11 @@ class EventType:
     #: observation the image came from) and ``button`` (1 left, 2 middle,
     #: 3 right).
     CLICK = 4
+
+    #: Which modules running skills hold, posted by the robot to its own
+    #: skills when that changes. ``data``: ``holders``, skill name to the
+    #: modules it writes. :attr:`Skill.held_modules` reads it.
+    MODULES_HELD = 5
 
     CUSTOM_START = 100
 
@@ -147,6 +153,24 @@ class Event:
             f"data={dict(self.data)!r})"
         )
 
+    def to_wire(self) -> dict[str, Any]:
+        """This event as plain data, for a message between hosts."""
+        return {
+            "type": int(self.type),
+            "source": self.source,
+            "data": dict(self.data),
+            "timestamp": self.timestamp,
+        }
+
+    @classmethod
+    def from_wire(cls, record: Mapping[str, Any]) -> "Event":
+        return cls(
+            type=int(record["type"]),
+            source=str(record.get("source", "")),
+            data=dict(record.get("data") or {}),
+            timestamp=float(record.get("timestamp", time.time())),
+        )
+
 
 def event_handler(event_type: int):
     """Register a method as a handler for *event_type*.
@@ -220,6 +244,17 @@ class EventHost:
         self._event_handlers = collect_event_handlers(self)
         #: What the most recent drain produced, for the tick to hand to skills.
         self._events: list[Event] = []
+        #: Events from outside this host's modules, e.g. the robot's, which a
+        #: controller receives on its state thread.
+        self._posted_events: deque[Event] = deque()
+
+    def post_event(self, event: Event) -> None:
+        """Hand this host an event its own modules did not emit.
+
+        Safe from any thread: it is dispatched with the next tick's batch,
+        on the control thread, like a module's event.
+        """
+        self._posted_events.append(event)
 
     def _drain_events(self) -> list[Event]:
         """Collect what this host's modules emitted and run the handlers.
@@ -230,6 +265,8 @@ class EventHost:
         not by which module reported them.
         """
         events: list[Event] = []
+        while self._posted_events:
+            events.append(self._posted_events.popleft())
         for name, module in self.modules.items():
             try:
                 events.extend(module.drain_events())

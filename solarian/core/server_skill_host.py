@@ -17,7 +17,7 @@ import time
 from multiprocessing.managers import SharedMemoryManager
 
 from solarian.core.action import Action, ActionType, ModuleAction
-from solarian.core.skill import trace_actions
+from solarian.core.skill import SkillStatus, trace_actions
 from solarian.core.skill_registry import load_skill_class
 from solarian.core.event import event_inbox_for
 from solarian.core.execution import ExecutionPlace
@@ -132,16 +132,19 @@ class ServerSkillHost:
         """
         name = str(data.get("skill") or "")
         path = str(data.get("path") or "")
+        run_id = int(data.get("run_id") or 0)
         try:
             skill_cls = load_skill_class(path)
         except Exception as exc:
             logger.warning("Cannot start skill '%s' from %r: %s", name, path, exc)
+            self._post_status(run_id, SkillStatus.FAILED)
             return
-        run_id = int(data.get("run_id") or 0)
         running = self._local_skills.get(name)
         if running is not None and running.is_alive():
             if running.skill_id == run_id:
-                logger.info("Skill '%s' already running (pid=%s)", name, running.pid)
+                # Asked again because the controller has not seen the run's
+                # RUNNING row, which the link may have dropped.
+                self._post_status(run_id, SkillStatus.RUNNING)
                 return
             # A newer run whose STOP for the old one was lost: it replaces the old run.
             self.stop_skill(name)
@@ -164,12 +167,17 @@ class ServerSkillHost:
             skill.start()
         except ConfigError as exc:
             logger.error("Could not start skill '%s': %s", name, exc)
+            self._post_status(run_id, SkillStatus.FAILED)
             return
         except Exception:
             logger.exception("Could not start skill '%s'", name)
+            self._post_status(run_id, SkillStatus.FAILED)
             return
         self._local_skills[name] = skill
         logger.info("Started skill '%s' on the server (pid=%s)", name, skill.pid)
+
+    def _post_status(self, run_id: int, status: SkillStatus) -> None:
+        self.skills_status_buffer.put(skill_id=run_id, status=int(status), timestamp=time.time())
 
     def stop_named_skill(self, data: dict) -> None:
         """Stop the run a ``STOP_SKILL`` names; a retried stop for a run already gone is ignored."""

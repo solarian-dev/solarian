@@ -240,7 +240,9 @@ def sim_connect(robot) -> None:
             module.module_bus.override_port_bus(port, client)
         # No hardware calibration in sim; establishes module.calibration = {}.
         module.load_calibration()
-        module.connect()
+        # As on hardware, a process module opens its devices in its own process.
+        if not module.execution_mode.crosses_process_boundary:
+            module.connect()
 
     robot.connected = True
     logger.info("Robot connected to MuJoCo world (%d components)", len(specs))

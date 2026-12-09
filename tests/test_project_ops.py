@@ -146,6 +146,17 @@ def test_the_project_template_has_a_skills_package(tmp_path):
     assert (root / "newbot" / "skills" / "__init__.py").is_file()
 
 
+def test_a_hyphenated_project_imports_its_underscored_package(tmp_path):
+    root = scaffold_project("my-bot", target_dir=tmp_path)
+    assert not (root / "my-bot").exists()
+    assert (root / "my_bot" / "modules" / "__init__.py").is_file()
+    for name in ("settings.py", "robot.py", "action.py", "observation.py"):
+        text = (root / "my_bot" / name).read_text()
+        assert "my-bot." not in text, name
+        compile(text, name, "exec")
+    assert "ROBOT_CLASS = 'my_bot.robot.MyBotRobot'" in (root / "my_bot" / "settings.py").read_text()
+
+
 def test_the_project_template_carries_an_example_op(tmp_path):
     root = scaffold_project("newbot", target_dir=tmp_path)
     example = root / "newbot" / "datasets" / "drop_short_episodes.py"

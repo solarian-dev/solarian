@@ -1,9 +1,11 @@
+import msgpack
 import zmq
 import time
 import threading
 import os
 import sys
 from abc import ABC, abstractmethod
+from collections import deque
 from pathlib import Path
 from typing import Any
 from multiprocessing.managers import SharedMemoryManager
@@ -33,7 +35,7 @@ from solarian.utils.shared_memory.action_queue import ModuleActionQueue
 from solarian.utils.shared_memory.skill_status_buffer import SkillStatusBuffer
 from solarian.conf import settings
 from solarian.core.action import ActionType, ModuleAction, action_handler
-from solarian.core.event import EventHost, event_inbox_for
+from solarian.core.event import Event, EventHost, EventType, event_inbox_for
 from solarian.core.execution import ExecutionMode
 from solarian.core.skill import (
     SkillStatus,
@@ -54,6 +56,13 @@ _MAX_COMMAND_AGE_S = 1.0
 # Messages the state socket queues before it starts dropping, when the relay
 # falls behind. A few frames of slack; more would only deliver stale ones.
 _STATE_SNDHWM = 16
+
+# How long (s) each event rides on every state message. The state stream drops
+# messages when a reader falls behind, which costs an observation nothing (the
+# next one replaces it) but would lose an event for good.
+_EVENT_RESEND_S = 2.0
+# Events repeated at once, at most; beyond it the oldest stop being repeated.
+_EVENT_RESEND_MAX = 256
 
 # How often the control loop asks whether a module died or the link dropped.
 # Both are judged in seconds, so checking at 20 Hz is already generous.
@@ -305,6 +314,15 @@ class Robot(EventHost, ABC):
         self._last_recording_sent: tuple | None = None
         #: Skill-status records included in the last successful send.
         self._skill_status_sent = 0
+        #: Events the modules emitted, for the next observation message. Bounded
+        #: so a robot with no controller listening does not grow without end.
+        self._events_to_send: deque[Event] = deque(maxlen=1000)
+        #: Numbered wire records repeated on every message for _EVENT_RESEND_S,
+        #: with when each was first sent (monotonic s).
+        self._events_in_flight: deque[tuple[float, dict]] = deque(maxlen=_EVENT_RESEND_MAX)
+        self._event_seq = 0
+        #: Tells a controller this robot restarted, and its numbering with it.
+        self._event_stream = os.urandom(6).hex()
         #: Last time a camera image was put on the wire. Monotonic.
         self._last_preview_image_s = 0.0
         self.action_queues = {}
@@ -416,6 +434,12 @@ class Robot(EventHost, ABC):
         self._deferred_starts: dict[str, dict] = {}
         #: Why a skill never started, by run id, for its FAILED status row.
         self._launch_failures: dict[int, str] = {}
+        #: Modules held by the skills the controller runs off this robot, by
+        #: skill name, as it last reported them.
+        self._remote_holders: dict[str, list[str]] = {}
+        #: What the robot-side skills were last told is held; ``None`` makes
+        #: the next tick tell them again.
+        self._posted_holders: dict[str, list[str]] | None = None
         self._init_events()
 
 
@@ -608,6 +632,9 @@ class Robot(EventHost, ABC):
             # session is not that evidence either.
             if "action" in msg.data or "heartbeat" in msg.data:
                 self._last_command_ns = time.monotonic_ns()
+            held = msg.data.get("held_modules")
+            if isinstance(held, dict):
+                self._remote_holders = {str(name): sorted(map(str, modules)) for name, modules in held.items()}
 
             raw_actions = list(msg.data.get("actions", ()))
             if "action" in msg.data:
@@ -683,6 +710,26 @@ class Robot(EventHost, ABC):
                     }
                     for r in records
                 ]
+
+        # The controller's handlers and skills see the robot's events as their
+        # own; its keyboard's never come this way. It posts each number once.
+        now = time.monotonic()
+        while self._events_to_send:
+            event = self._events_to_send.popleft()
+            record = event.to_wire()
+            try:
+                msgpack.packb(record)
+            except (TypeError, ValueError):
+                logger.warning("%r cannot be sent to the controller: its data is not plain data", event)
+                continue
+            self._event_seq += 1
+            record["seq"] = self._event_seq
+            self._events_in_flight.append((now, record))
+        while self._events_in_flight and now - self._events_in_flight[0][0] > _EVENT_RESEND_S:
+            self._events_in_flight.popleft()
+        if self._events_in_flight:
+            msg.data["events"] = [record for _, record in self._events_in_flight]
+            msg.data["event_stream"] = self._event_stream
 
         payload = msg.serialize()
         StatusBoard.set("Obs payload (KB)", round(len(payload) / 1024.0, 1))
@@ -842,6 +889,8 @@ class Robot(EventHost, ABC):
             return True
         if self._recording_snapshot() != self._last_recording_sent:
             return True
+        if self._events_to_send:
+            return True
         skill_count = (
             self.skills_status_buffer.count
             if self.skills_status_buffer is not None
@@ -901,8 +950,10 @@ class Robot(EventHost, ABC):
             # on this thread, then advance the inline modules, whose loop this
             # is. A robot-side skill sees the batch through its inbox.
             events = self._drain_events()
+            self._events_to_send.extend(events)
             self._tick_local_modules()
             self._fan_out_events(events)
+            self._post_held_modules()
 
             if poller.poll(timeout=_IDLE_POLL_MS):
                 for action in self.get_actions():
@@ -944,12 +995,25 @@ class Robot(EventHost, ABC):
         skill.event_inbox = event_inbox_for(skill)
         skill.trace_outbox = event_inbox_for(skill)
         self._local_skills[skill.skill_name] = skill
+        self._posted_holders = None
         skill.start()
         return skill
 
     def forget_skill(self, skill) -> None:
         """Drop a stopped skill from the registry so it stops receiving events."""
         self._local_skills.pop(skill.skill_name, None)
+
+    def _post_held_modules(self) -> None:
+        """Tell the robot-side skills which modules every running skill writes, when that changes."""
+        holders = dict(self._remote_holders)
+        for name, skill in self._local_skills.items():
+            modules = skill.commanded_module_names()
+            if modules:
+                holders[name] = sorted(modules)
+        if holders == self._posted_holders:
+            return
+        self._posted_holders = holders
+        self._fan_out_events([Event(type=EventType.MODULES_HELD, source="robot", data={"holders": holders})])
 
     @action_handler(ActionType.START_SKILL)
     def start_named_skill(self, action, t_now: float) -> bool:
@@ -966,16 +1030,19 @@ class Robot(EventHost, ABC):
         data = action.data
         name = str(data.get("skill") or "")
         path = str(data.get("path") or "")
+        run_id = int(data.get("run_id") or 0)
         try:
             load_skill_class(path)
         except Exception as exc:
             logger.warning("Cannot start skill '%s' from %r: %s", name, path, exc)
+            self._report_launch_failure(run_id, str(exc))
             return True
-        run_id = int(data.get("run_id") or 0)
         running = self._local_skills.get(name)
         if running is not None and running.is_alive():
             if running.skill_id == run_id:
-                logger.info("Skill '%s' already running (pid=%s)", name, running.pid)
+                # Asked again because the controller has not seen the run's
+                # RUNNING row, which the link may have dropped.
+                self.skills_status_buffer.put(skill_id=run_id, status=int(SkillStatus.RUNNING), timestamp=time.time())
                 return True
             # A newer run whose STOP for the old one was lost on the conflated
             # socket: it replaces the old run rather than being dropped.
@@ -1000,20 +1067,19 @@ class Robot(EventHost, ABC):
             )
         except ConfigError as exc:
             logger.error("Could not start skill '%s': %s", name, exc)
-            # Without an ending row the controller would believe it runs.
-            run_id = int(data.get("run_id") or 0)
-            self._launch_failures[run_id] = str(exc)
-            self.skills_status_buffer.put(
-                skill_id=run_id,
-                status=int(SkillStatus.FAILED),
-                timestamp=time.time(),
-            )
+            self._report_launch_failure(int(data.get("run_id") or 0), str(exc))
             return
-        except Exception:
+        except Exception as exc:
             logger.exception("Could not start skill '%s'", name)
+            self._report_launch_failure(int(data.get("run_id") or 0), str(exc))
             return
         logger.info("Started skill '%s' (pid=%s)", name, skill.pid)
         self._reserve_encoder_core()
+
+    def _report_launch_failure(self, run_id: int, reason: str) -> None:
+        """End a run that never started: the controller believes it runs, and asks again, until a row says otherwise."""
+        self._launch_failures[run_id] = reason
+        self.skills_status_buffer.put(skill_id=run_id, status=int(SkillStatus.FAILED), timestamp=time.time())
 
     @action_handler(ActionType.STOP_SKILL)
     def stop_named_skill(self, action, t_now: float) -> bool:
@@ -1148,6 +1214,10 @@ class Robot(EventHost, ABC):
 
             if not module.needs_motor_calibration():
                 logger.info(f"No calibration required for module {module_name}")
+                # A process module opens its devices in its own process; a
+                # thread or inline one never gets that chance, so it opens them here.
+                if not module.execution_mode.crosses_process_boundary:
+                    module.connect()
                 continue
 
             module.connect()
@@ -1542,9 +1612,12 @@ class Robot(EventHost, ABC):
             # macOS AVFoundation cameras which only allow one consumer). In sim
             # this clears the parent-side buses while keeping each module's
             # BusClient override so the forked children re-attach to the world.
+            # A thread or inline module runs in this process and is never
+            # reconnected, so it keeps its connection.
             for module in self.modules.values():
                 module._status_mp_q = status_mp_q
-                module.disconnect()
+                if module.execution_mode.crosses_process_boundary:
+                    module.disconnect()
 
             self._assign_own_cores()
             if self.is_sim:

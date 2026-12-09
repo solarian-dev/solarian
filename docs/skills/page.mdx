@@ -104,7 +104,22 @@ def control_step(self, dt):
     )
 ```
 
-Names, not `Module` objects: construct with `PickSkill(params={"arm": "right_arm", ...})`. Occupancy is those writer keys (`arm`, `gripper`). That is what lets one skill class run on either host: a name crosses a link, a `Module` cannot.
+Names, not `Module` objects: construct with `PickSkill(params={"arm": "right_arm", ...})`. Occupancy is those writer keys (`arm`, `gripper`, `base`). That is what lets one skill class run on either host: a name crosses a link, a `Module` cannot.
+
+A skill that only acts on modules when no one else wants them, such as reflexive body language, binds them under other keys, so it claims nothing and preempts nothing. On the robot, it reads `self.held_modules`, the modules every other running skill writes, wherever that skill runs. It sends nothing to those modules:
+
+```python
+def control_step(self, dt):
+    head = self.params["head"]
+    if head in self.held_modules:
+        return None
+    return Action(
+        action_type=ActionType.MODULE_ACTION,
+        data={head: {"action_type": ActionType.MOVE_J, "data": nod_fields}},
+    )
+```
+
+The controller sends the modules its skills hold along with every message to the robot, and the robot adds those of its own skills. Controller-side skills always see an empty set.
 
 Whichever host runs it, the returned `MODULE_ACTION` is split per module and pushed onto the skill's own `action_queues` — one queue per module it commands. On the robot the module at the other end applies it directly. On the controller the control loop drains those queues, merges what every running skill commanded, and sends one message to the robot.
 

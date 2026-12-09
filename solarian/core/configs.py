@@ -569,6 +569,10 @@ class ModelEndpointConfig(BaseModel):
     reasoning_effort: str | None = None
     #: Seconds a single API call may take before it fails.
     timeout_s: float = 120.0
+    #: Give the planner the provider's own web search (``openai_responses``
+    #: and ``anthropic`` only). The provider runs the searches, so they skip
+    #: the harness's allow-lists and log; a search MCP server does not.
+    web_search: bool = False
 
 
 class MonitorConfig(ModelEndpointConfig):
@@ -666,6 +670,11 @@ class AgentConfig(BaseModel):
     record_runs: bool = True
     #: Plan and point, but never start a skill.
     dry_run: bool = False
+    #: Seconds a function tool (``Controller.function_tools``) may take before
+    #: the planner is told it did not answer.
+    function_tool_timeout_s: float = 10.0
+    #: Characters of a function tool's answer the planner sees; the rest is cut.
+    function_tool_max_chars: int = 6000
 
 
 class ControllerConfig(BaseModel):

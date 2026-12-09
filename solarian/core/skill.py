@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional
 
+from solarian.core.event import EventType
 from solarian.core.execution import ExecutionMode, ExecutionPlace, WorkerExit
 from solarian.core.runner import Runner, make_runner
 from solarian.utils import get_log_queue, setup_process_logging
@@ -51,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 # Param keys whose values are module names this skill *writes*. Occupancy and
 # action-queue wiring read these; read-only roles (leader, camera) stay out.
-_WRITER_KEYS = ("arm", "gripper")
+_WRITER_KEYS = ("arm", "gripper", "base")
 
 
 def written_modules(params: Mapping[str, Any]) -> set[str]:
@@ -329,6 +330,10 @@ class Skill(ABC):
         #: What happened since the previous step, oldest first. Refreshed by
         #: :meth:`step`, so it is this tick's batch for the whole step.
         self.events: list = []
+        #: Modules other running skills write, for a skill that claims none
+        #: but acts on them when free. Kept by :meth:`step` from the host's
+        #: ``MODULES_HELD`` events; only the robot posts them.
+        self.held_modules: set[str] = set()
         #: Where :meth:`trace` posts rows; the host drains it into the robot's
         #: recorder. ``None`` for a skill no host started, which traces nothing.
         self.trace_outbox = None
@@ -675,6 +680,14 @@ class Skill(ABC):
         it stable for the length of the step.
         """
         self.events = self._drain_inbox()
+        for event in self.events:
+            if int(event.type) == EventType.MODULES_HELD:
+                self.held_modules = {
+                    module
+                    for holder, modules in event.data["holders"].items()
+                    if holder != self.skill_name
+                    for module in modules
+                }
         now = time.monotonic()
         dt = (
             now - self._t_last_step

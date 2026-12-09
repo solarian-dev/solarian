@@ -26,8 +26,9 @@ projects/ur5
 projects/my_solarian
 projects/so100
 projects/lekiwi
-# Tracked in its own repository
+# Tracked in their own repositories
 projects/arm1
+projects/agibot-ti
 
 plugins
 chats

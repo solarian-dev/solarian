@@ -352,3 +352,150 @@ class _RecordingSkill(Skill):
     def control_step(self, dt):
         self.seen.append(list(self.events))
         return None
+
+
+class TestEventsOnTheWire:
+    """A robot module's events reach the controller on the observation message."""
+
+    def test_an_event_survives_the_wire(self):
+        event = Event(type=EventType.KEY_DOWN, source="voice", data={"text": "hola"}, timestamp=12.5)
+        assert Event.from_wire(event.to_wire()) == event
+
+    def test_a_posted_event_is_dispatched_with_the_next_tick(self):
+        ctrl = EventCtrl()
+        ctrl._init_events()
+        ctrl.post_event(Event(type=EventType.KEY_DOWN, source="robot", data={"key": "w"}, timestamp=2.0))
+        ctrl.modules["keyboard"].emit(EventType.KEY_DOWN, key="now")
+
+        events = ctrl._drain_events()
+
+        # Merged with the modules' batch by when they happened, not by source.
+        assert [e.data["key"] for e in ctrl.seen] == ["w", "now"]
+        assert len(events) == 2
+        assert ctrl._drain_events() == []
+
+    @pytest.fixture
+    def robot(self):
+        from collections import deque
+
+        from solarian.core.robot import Robot
+        from solarian.core.clock_sync import LatencyEma
+
+        class WireRobot(Robot):
+            """send_observation only: the socket keeps what it is given."""
+
+            def __init__(self):
+                self.recorder = None
+                self.identity = None
+                self._record_request = 0
+                self._last_recording_sent = None
+                self.skills_status_buffer = None
+                self._skill_status_sent = 0
+                self._events_to_send = deque()
+                self._events_in_flight = deque()
+                self._event_seq = 0
+                self._event_stream = "run1"
+                self.disabled_modules = set()
+                self.sent: list[bytes] = []
+                self.state_socket = SimpleNamespace(send=self.sent.append)
+                self._obs_compress_latency = LatencyEma()
+
+            def control_loop(self):
+                pass
+
+            def disconnect(self):
+                pass
+
+        Robot._instance = None
+        yield WireRobot()
+        Robot._instance = None
+
+    def test_the_robot_repeats_each_event_until_the_window_passes(self, robot, monkeypatch):
+        import solarian.core.robot as robot_module
+        from solarian.core import Observation
+        from solarian.core.message import Message
+
+        clock = [100.0]
+        monkeypatch.setattr(robot_module.time, "monotonic", lambda: clock[0])
+        robot._events_to_send.append(Event(type=EventType.BUTTON_DOWN, source="voice", data={"text": "hola"}))
+        assert robot._should_send_observation(Observation({})) is True
+
+        robot.send_observation(Observation({}))
+        robot._events_to_send.append(Event(type=EventType.BUTTON_UP, source="voice", data={"text": "chau"}))
+        clock[0] += robot_module._EVENT_RESEND_S - 0.1
+        robot.send_observation(Observation({}))
+        clock[0] += 0.2
+        robot.send_observation(Observation({}))
+        clock[0] += robot_module._EVENT_RESEND_S
+        robot.send_observation(Observation({}))
+
+        sent = [Message.deserialize(raw).data for raw in robot.sent]
+        assert [[(e["seq"], e["data"]["text"]) for e in data.get("events", ())] for data in sent] == [
+            [(1, "hola")],
+            [(1, "hola"), (2, "chau")],
+            [(2, "chau")],
+            [],
+        ]
+        assert sent[0]["event_stream"] == "run1"
+
+    def test_an_event_that_cannot_cross_is_dropped_not_the_message(self, robot):
+        from solarian.core import Observation
+        from solarian.core.message import Message
+
+        robot._events_to_send.append(Event(type=EventType.BUTTON_DOWN, data={"obj": object()}))
+        robot._events_to_send.append(Event(type=EventType.BUTTON_UP, data={"ok": 1}))
+
+        robot.send_observation(Observation({}))
+
+        (data,) = (Message.deserialize(raw).data for raw in robot.sent)
+        assert [e["data"] for e in data["events"]] == [{"ok": 1}]
+
+    @staticmethod
+    def _controller_receiving(*messages):
+        from solarian.core.clock_sync import LatencyEma
+        from solarian.core.message import Message
+
+        ctrl = EventCtrl()
+        ctrl._init_events()
+        ctrl._obs_latency = LatencyEma()
+        ctrl._robot_event_stream = None
+        ctrl._robot_event_seq = 0
+        payloads = []
+        for data in messages:
+            msg = Message()
+            msg.data = data
+            payloads.append(msg.serialize())
+        ctrl.state_socket = SimpleNamespace(recv=lambda flags=0: payloads.pop(0))
+        for _ in messages:
+            ctrl.get_state()
+        ctrl._drain_events()
+        return ctrl
+
+    @staticmethod
+    def _record(seq, key):
+        return {**Event(type=EventType.KEY_DOWN, source="voice", data={"key": key}).to_wire(), "seq": seq}
+
+    def test_the_controller_handles_the_robots_events(self):
+        ctrl = self._controller_receiving(
+            {"event_stream": "run1", "events": [self._record(1, "x"), {"source": "voice", "seq": 2}]},
+        )
+
+        # The malformed one is skipped, not the message.
+        assert [(e.source, e.data["key"]) for e in ctrl.seen] == [("voice", "x")]
+
+    def test_a_repeated_event_is_handled_once(self):
+        ctrl = self._controller_receiving(
+            {"event_stream": "run1", "events": [self._record(1, "a")]},
+            {"event_stream": "run1", "events": [self._record(1, "a"), self._record(2, "b")]},
+            {"event_stream": "run1", "events": [self._record(2, "b")]},
+        )
+
+        assert [e.data["key"] for e in ctrl.seen] == ["a", "b"]
+
+    def test_a_restarted_robot_numbers_its_events_afresh(self):
+        ctrl = self._controller_receiving(
+            {"event_stream": "run1", "events": [self._record(5, "before")]},
+            {"event_stream": "run2", "events": [self._record(1, "after")]},
+        )
+
+        assert [e.data["key"] for e in ctrl.seen] == ["before", "after"]

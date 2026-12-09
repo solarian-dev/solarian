@@ -108,20 +108,15 @@ def scaffold_project(project_name: str, target_dir: Path | None = None, force: b
         )
     project_root.mkdir(parents=True, exist_ok=True)
 
-    # create a modules directory
-    modules_dir = project_root / project_name / "modules"
-    modules_dir.mkdir(parents=True, exist_ok=True)
-    # create a __init__.py file in the modules directory
-    (modules_dir / "__init__.py").touch()
-    # create a module.py file in the modules directory
-
-    skills_dir = project_root / project_name / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    (skills_dir / "__init__.py").touch()
+    package_name = project_name.replace("-", "_")
+    for sub in ("modules", "skills"):
+        sub_dir = project_root / package_name / sub
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (sub_dir / "__init__.py").touch()
 
     ctx = {
         "project_name": project_name,
-        "package_name": project_name.replace("-", "_"),
+        "package_name": package_name,
         "project_name_camel": project_name.replace("-", " ").replace("_", " ").title().replace(" ", ""),
         **op_context("drop_short_episodes"),
     }

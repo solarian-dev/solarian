@@ -12,6 +12,7 @@ from solarian.core.event import Event, EventType, event_handler
 from solarian.core.execution import ExecutionMode, ExecutionPlace
 from solarian.core.skill import Skill, SkillStatus, Tool
 from solarian.core.controller import (
+    _REMOTE_START_RETRY_S,
     _REMOTE_STOP_RETRY_S,
     _REMOTE_STOP_TIMEOUT_S,
     Controller,
@@ -494,6 +495,70 @@ def test_stopping_a_remote_skill_is_sent_as_stop_skill():
     assert action.data["run_id"] == run_id(ctrl, "cup_arrange")
 
 
+def test_every_message_says_what_the_skills_off_the_robot_hold():
+    from solarian.core.message import Message
+
+    ctrl = TeleopCtrl()
+    sent: list[Message] = []
+    ctrl.action_socket = SimpleNamespace(send=lambda raw: sent.append(Message.deserialize(raw)))
+    ctrl.start_skill(HoldSkill("leader_follow", {"arm": RIGHT_ARM}))
+    ctrl.start_skill(RemoteSkill(params={"gripper": RIGHT_GRIPPER}))
+    ctrl.start_skill(RemoteSkill(name="relay_policy", params={"base": "base"}, execution_place="server"))
+    ctrl._tick_skills()
+
+    ctrl._send_message(Message(data={"heartbeat": True}))
+    ctrl.stop_skill("leader_follow")
+    ctrl._tick_skills()
+    ctrl._send_action(Action(action_type=ActionType.STOP))
+
+    assert sent[0].data["held_modules"] == {"leader_follow": [RIGHT_ARM], "relay_policy": ["base"]}, (
+        "a skill on the robot is the robot's to report"
+    )
+    assert sent[1].data["held_modules"] == {"relay_policy": ["base"]}
+
+
+def asked_to_start(ctrl, name, seconds_ago):
+    """Backdate the last request for a start so the retry can be exercised."""
+    last, start = ctrl._remote_starting[name]
+    ctrl._remote_starting[name] = (last - seconds_ago, start)
+
+
+def test_a_start_the_robot_never_confirmed_is_asked_for_again():
+    """The skill counts as running from the request, so a robot that comes up
+    after the controller, or a dropped request, would leave it running nowhere."""
+    ctrl = TeleopCtrl()
+    ctrl.press("c")
+    first = ctrl._tick_skills()
+    assert ctrl._tick_skills() is None
+
+    asked_to_start(ctrl, "cup_arrange", _REMOTE_START_RETRY_S)
+    again = ctrl._tick_skills()
+
+    assert int(again.action_type) == int(ActionType.START_SKILL)
+    assert again.data == first.data
+
+
+def test_any_row_for_the_run_confirms_its_start():
+    ctrl = TeleopCtrl()
+    ctrl.press("c")
+    ctrl._tick_skills()
+
+    ended(ctrl, run_id(ctrl, "cup_arrange"), SkillStatus.RUNNING)
+
+    assert ctrl._remote_starting == {}
+    assert "cup_arrange" in ctrl.running_skills
+
+
+def test_a_stopped_skill_is_not_asked_to_start_again():
+    ctrl = TeleopCtrl()
+    ctrl.press("c")
+    ctrl._tick_skills()
+
+    ctrl.stop_skill("cup_arrange")
+
+    assert ctrl._remote_starting == {}
+
+
 def stopping_since(ctrl, name, first_offset=0.0, last_offset=0.0):
     """Backdate a pending stop so the retry and deadline logic can be exercised."""
     first, last, run = ctrl._remote_stopping[name]
@@ -558,6 +623,12 @@ def test_commanded_modules_come_from_params():
     assert skill.commanded_module_names() == {"right_arm", "right_gripper"}
 
 
+def test_a_mobile_base_is_a_commanded_module():
+    skill = HoldSkill("walk", {"base": "base", "camera": "head_camera"})
+
+    assert skill.commanded_module_names() == {"base"}
+
+
 def test_the_think_process_names_a_skill_and_the_controller_builds_it():
     ctrl = TeleopCtrl()
     ctrl.skill_command_queue.put(
@@ -600,7 +671,7 @@ def test_start_tool_with_an_unknown_name_raises():
 def test_only_agent_enabled_tools_reach_the_agent(monkeypatch):
     import solarian.core.ai.agent as agent
 
-    monkeypatch.setattr(agent, "AgentHarness", lambda host, cfg, tools: tools)
+    monkeypatch.setattr(agent, "AgentHarness", lambda host, cfg, tools, function_tools: tools)
     ctrl = TeleopCtrl()
     ctrl.cfg = SimpleNamespace(agent=object())
 

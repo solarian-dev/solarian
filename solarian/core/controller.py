@@ -7,7 +7,7 @@ import math
 import numpy as np
 from abc import ABC
 from dataclasses import dataclass, field
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -71,6 +71,7 @@ from solarian.utils.shared_memory.skill_status_buffer import SkillStatusBuffer
 from solarian.utils.configs import ConfigError, load_config_yaml
 
 if TYPE_CHECKING:
+    from solarian.core.ai.agent.function_tools import FunctionToolSource
     from solarian.core.recording import ControllerRecorder
     from solarian.core.recording.episode_log import EpisodeLog
 
@@ -83,12 +84,14 @@ logger = logging.getLogger(__name__)
 # does not wait on it.
 _REMOTE_STOP_RETRY_S = 0.2
 _REMOTE_STOP_TIMEOUT_S = 3.0
+# Seconds between re-requests of a remote ``START_SKILL`` the robot has not
+# confirmed. No deadline: a robot that is not up yet gets it when it comes up.
+_REMOTE_START_RETRY_S = 1.0
 
 # How long to keep re-requesting an episode boundary before giving up. Resent
 # every tick rather than on a slower timer: teleop is unusable while it is
 # pending, and an episode with a late boundary is worth less than one tick.
 _RECORD_REQUEST_TIMEOUT_S = 3.0
-
 
 @dataclass
 class SkillRecord:
@@ -136,6 +139,10 @@ class Controller(EventHost, ABC):
     #: :meth:`~Skill.tool_spec`. One skill can back several tools — one policy
     #: skill, a pick config and a place config.
     tools: dict[str, Tool] = {}
+    #: Where the agent's lookups come from (an MCP server, a local API): tools
+    #: that answer in the planner's turn instead of starting a skill. See
+    #: :class:`~solarian.core.ai.agent.function_tools.FunctionToolSource`.
+    function_tools: "Sequence[FunctionToolSource]" = ()
 
     def __init__(self, cfg: ControllerConfig):
         self.cfg = cfg
@@ -189,6 +196,10 @@ class Controller(EventHost, ABC):
         self.telemetry: dict[str, str] = {}
         #: When the last state message arrived, for the robot-link age row.
         self._last_state_ns: int | None = None
+        #: The robot repeats each event on several messages; these are the run
+        #: of the robot that numbered them and the last number posted.
+        self._robot_event_stream: str | None = None
+        self._robot_event_seq = 0
         #: When this controller last put anything on the action socket, so the
         #: heartbeat only fills real silence.
         self._last_send_ns = time.monotonic_ns()
@@ -309,7 +320,7 @@ class Controller(EventHost, ABC):
         }
         if not tools:
             logger.warning("agent is configured but %s has no agent_enabled tools", type(self).__name__)
-        return AgentHarness(host=self, cfg=self.cfg.agent, tools=tools)
+        return AgentHarness(host=self, cfg=self.cfg.agent, tools=tools, function_tools=self.function_tools)
 
     def load_module_config(self, module_name: str, module_class: type):
         """Load module config from YAML using the module's own config class.
@@ -481,6 +492,20 @@ class Controller(EventHost, ABC):
         if "disabled_modules" in msg.data:
             self._adopt_robot_disabled(set(msg.data["disabled_modules"]))
 
+        events = msg.data.get("events", ())
+        if events and msg.data.get("event_stream") != self._robot_event_stream:
+            self._robot_event_stream = msg.data.get("event_stream")
+            self._robot_event_seq = 0
+        for record in events:
+            try:
+                seq = int(record["seq"])
+                if seq <= self._robot_event_seq:
+                    continue
+                self._robot_event_seq = seq
+                self.post_event(Event.from_wire(record))
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Ignoring a malformed event from the robot: %r", record)
+
         if "skill_status" in msg.data:
             recs = msg.data["skill_status"]
             self._ingest_skill_status_records(recs)
@@ -532,7 +557,13 @@ class Controller(EventHost, ABC):
         silence from the gap between two messages. This socket is CONFLATE: a
         heartbeat sent on top of a command not yet transmitted would replace
         it.
+
+        Each message also says which modules the skills running off the robot
+        write, for the robot's own skills to leave alone. Carried by every
+        message rather than sent once, because a conflated socket drops
+        messages, not fields.
         """
+        msg.data["held_modules"] = self._held_off_robot
         self.action_socket.send(msg.serialize())
         self._last_send_ns = time.monotonic_ns()
 
@@ -1181,6 +1212,9 @@ class Controller(EventHost, ABC):
         #: monotonic seconds. The run id keeps a retried stop from reaching a
         #: later run of the same skill.
         self._remote_stopping: dict[str, tuple[float, float, int | None]] = {}
+        #: Remote skills asked to start whose host has sent no status row for
+        #: the run yet, as ``name -> (last_request_t, START_SKILL)``.
+        self._remote_starting: dict[str, tuple[float, Action]] = {}
         self._skill_registry = self._collect_controller_skills()
         #: Each start of a skill is one invocation; this maps a running skill's
         #: name to its invocation, so whoever started it can tell its end from
@@ -1189,6 +1223,9 @@ class Controller(EventHost, ABC):
         self._invocation_seq = 0
         #: Why each skill being stopped is stopping, reported when it ends.
         self._stop_reasons: dict[str, str] = {}
+        #: Modules written by the skills running off the robot, by skill name,
+        #: as of this tick. Every message to the robot carries it.
+        self._held_off_robot: dict[str, list[str]] = {}
         #: ``(fn, future)`` to run on the control thread; see :meth:`call_on_control_thread`.
         self._control_calls: queue.SimpleQueue = queue.SimpleQueue()
         #: True while running a call the agent queued, so what it starts and
@@ -1673,21 +1710,21 @@ class Controller(EventHost, ABC):
         skill.skill_id = self._invocation_seq
         if skill.execution_place.is_remote:
             cls = type(skill)
-            self._pending_actions.append(
-                Action(
-                    action_type=ActionType.START_SKILL,
-                    data={
-                        "skill": cls.registry_name(),
-                        "path": f"{cls.__module__}:{cls.__qualname__}",
-                        "params": skill.params,
-                        # The relay starts the ones placed on it and passes
-                        # the rest on, so one skill can run on either host
-                        # by configuration alone.
-                        "execution_place": skill.execution_place.value,
-                        "run_id": skill.skill_id,
-                    },
-                )
+            start = Action(
+                action_type=ActionType.START_SKILL,
+                data={
+                    "skill": cls.registry_name(),
+                    "path": f"{cls.__module__}:{cls.__qualname__}",
+                    "params": skill.params,
+                    # The relay starts the ones placed on it and passes
+                    # the rest on, so one skill can run on either host
+                    # by configuration alone.
+                    "execution_place": skill.execution_place.value,
+                    "run_id": skill.skill_id,
+                },
             )
+            self._pending_actions.append(start)
+            self._remote_starting[name] = (time.monotonic(), start)
             self._remote_running[name] = SkillRecord(
                 name=name,
                 execution_place=skill.execution_place,
@@ -1795,6 +1832,7 @@ class Controller(EventHost, ABC):
         # dropping it here would also drop the module set that makes it
         # preemptable, and a status row can only restore the record, not the
         # set — so a lost stop would leave a skill nothing can ever displace.
+        self._remote_starting.pop(name, None)
         remote_name = type(skill).registry_name() if skill is not None else rec.name
         if reason:
             self._stop_reasons[remote_name] = reason
@@ -1807,6 +1845,21 @@ class Controller(EventHost, ABC):
             )
         )
         logger.info("Stopping remote skill '%s'", remote_name)
+
+    def _retry_remote_starts(self) -> None:
+        """Keep asking the robot to start a skill until a status row names its run.
+
+        A skill counts as running here from the moment it is asked for, so a
+        lost ``START_SKILL`` would leave one that runs nowhere and is never
+        asked for again: the link conflates, and a robot that comes up after
+        the controller never saw the request. The robot starts a run once,
+        however often it is asked.
+        """
+        now = time.monotonic()
+        for name, (last, start) in list(self._remote_starting.items()):
+            if now - last >= _REMOTE_START_RETRY_S:
+                self._remote_starting[name] = (now, start)
+                self._pending_actions.append(start)
 
     def _retry_remote_stops(self) -> None:
         """Keep asking the robot to stop a skill until its status says it did.
@@ -1955,6 +2008,15 @@ class Controller(EventHost, ABC):
         say — so the operator is never left with nothing commanding the arm.
         """
 
+    def on_agent_text(self, text: str) -> None:
+        """Called on the control thread with each thing the agent says to the
+        person: a planner reply, or an ``ask_user`` question.
+
+        The chat panel shows it either way. Override to say it out loud, by
+        sending it to a speech module, say. A run's closing summary is a
+        report for the operator and does not come here.
+        """
+
     def check_agent_action(self, action_id: str, tool: str, elapsed_s: float) -> tuple | None:
         """A deterministic check on a running agent action, polled with the monitor.
 
@@ -1995,6 +2057,14 @@ class Controller(EventHost, ABC):
             )
         )
         logger.info("Stopping service %s/%s", module, field)
+
+    def send_action(self, action: Action) -> None:
+        """Send *action* to the robot with this tick's batch.
+
+        For a one-off command that belongs to no skill, such as text for a
+        speech module to say; anything that streams belongs in a skill.
+        """
+        self._pending_actions.append(action)
 
     def relax(self, *modules: str) -> None:
         """Cut torque on *modules* until their next motion command.
@@ -2042,7 +2112,8 @@ class Controller(EventHost, ABC):
 
         Rows carry the run id :meth:`start_skill` sent, so only the run the
         controller believes is current can be ended by one; a row from an
-        earlier run of the same skill only confirms that run's stop.
+        earlier run of the same skill only confirms that run's stop. Any row
+        for a run, RUNNING included, confirms that its start arrived.
         """
         id_to_name = {
             rec.skill_id: name
@@ -2060,6 +2131,9 @@ class Controller(EventHost, ABC):
                 skill_id = int(getattr(rec, "skill_id", 0))
                 status = int(getattr(rec, "status", 0))
                 reason = ""
+            for starting_name, (_, start) in list(self._remote_starting.items()):
+                if start.data["run_id"] == skill_id:
+                    self._remote_starting.pop(starting_name, None)
             if status not in (
                 int(SkillStatus.COMPLETED),
                 int(SkillStatus.FAILED),
@@ -2104,8 +2178,14 @@ class Controller(EventHost, ABC):
         if record_request is not None:
             return record_request
 
+        self._retry_remote_starts()
         self._retry_remote_stops()
         self._run_control_calls()
+        self._held_off_robot = {
+            name: sorted(rec.modules)
+            for name, rec in self.running_skills.items()
+            if rec.modules and rec.execution_place is not ExecutionPlace.ROBOT
+        }
         for skill in list(self._local_skills.values()):
             self._pending_actions.extend(trace_actions(skill))
         if self._pending_actions:

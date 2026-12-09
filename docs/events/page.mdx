@@ -47,6 +47,23 @@ The transport underneath depends on how the emitting module is scheduled — a `
 
 The host is whoever owns the module. Both `Controller` and `Robot` are event hosts, sharing the same `EventHost` machinery, so a limit switch on the robot reaches a robot-side handler without a round trip to the controller.
 
+## Robot events reach the controller
+
+The robot also sends every event its modules emit to the controller, on the next observation message. The controller dispatches them with its own modules' batch, ordered by when they happened, so a controller handler or a controller-side skill reacts to a robot module's event the same way it reacts to a key press. A robot module that hears speech, for example, emits it once and a handler on the controller hands it to the agent:
+
+```python {{ title: 'my_robot/controller.py' }}
+class MyRobotController(Controller):
+    # ... tools ...
+
+    @event_handler(VoiceEvent.SPEECH_HEARD)
+    def on_speech(self, event: Event) -> None:
+        self.agent.send_user_message(event.data["text"])
+```
+
+`event.source` names the robot module. The event crosses the link as plain data, so keep `data` to strings, numbers, lists and dicts: the robot drops an event it cannot send and logs a warning, rather than the message it rides on. A controller that falls behind drops observation messages, so the robot repeats each event on every message for two seconds and the controller handles it once. Controller events go nowhere else; the robot never sees the controller's key presses as events.
+
+A host that receives events from outside its own modules hands them over with `post_event(event)`, safe from any thread; they are dispatched with the next tick's batch.
+
 Every skill the host is running gets its own copy of each drained batch, posted to the skill's `event_inbox` and emptied into `self.events` at the top of its next step. That holds whether the skill runs in a process, on a thread, or inline on the host's own loop, so a skill never has to know which it is to read its events — only the kind of queue differs, and nothing above it can tell. It also means a skill the host skips on some tick keeps those events for the step that does run, instead of losing them.
 
 ## Declaring what a module emits

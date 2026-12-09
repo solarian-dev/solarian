@@ -6,7 +6,7 @@ import pytest
 
 from solarian.core.action import Action, ActionType
 from solarian.core.actuator_module import ActuatorModule
-from solarian.core.skill import Skill
+from solarian.core.skill import Skill, SkillStatus
 from solarian.core.robot import Robot
 
 
@@ -27,6 +27,16 @@ class FakeQueue:
 
     def put(self, action):
         self.actions.append(action)
+
+
+class FakeStatusBuffer:
+    """The skill status rows the robot posts for the controller, as ``(run_id, status)``."""
+
+    def __init__(self):
+        self.rows = []
+
+    def put(self, skill_id, status, timestamp, wait=True):
+        self.rows.append((skill_id, SkillStatus(status)))
 
 
 class WaveSkill(Skill):
@@ -87,7 +97,7 @@ class FakeRobot(Robot):
         self.modules = {"arm": module("arm"), "gripper": module("gripper")}
         self.observation_buffers = {"arm": object()}
         self.action_queues = {"arm": FakeQueue(), "gripper": FakeQueue()}
-        self.skills_status_buffer = None
+        self.skills_status_buffer = FakeStatusBuffer()
         self.disabled_modules = set()
         self._unrouted_action_modules = set()
         self._launch_failures = {}
@@ -175,6 +185,9 @@ def test_a_path_that_is_not_an_importable_skill_is_refused(caplog, path):
 
     assert "Cannot start skill 'nope'" in caplog.text
     assert robot._local_skills == {}
+    assert robot.skills_status_buffer.rows == [(1, SkillStatus.FAILED)], (
+        "the controller asks again until a row names the run"
+    )
 
 
 def test_starting_a_skill_that_is_already_running_is_a_no_op():
@@ -185,6 +198,16 @@ def test_starting_a_skill_that_is_already_running_is_a_no_op():
     start(robot, skill="wave")
 
     assert robot._local_skills["wave"] is first
+
+
+def test_a_repeated_start_says_again_that_the_run_is_running():
+    """The controller repeats a start whose RUNNING row it has not seen; the link may have dropped that row."""
+    robot = FakeRobot()
+    start(robot, skill="wave", run_id=7)
+
+    start(robot, skill="wave", run_id=7)
+
+    assert robot.skills_status_buffer.rows == [(7, SkillStatus.RUNNING)]
 
 
 def test_a_newer_run_replaces_one_whose_stop_was_lost():

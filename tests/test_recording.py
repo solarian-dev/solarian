@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from multiprocessing.managers import SharedMemoryManager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1814,6 +1815,10 @@ class _DeltaRobot(Robot):
         self._last_recording_sent = None
         self.skills_status_buffer = None
         self._skill_status_sent = 0
+        self._events_to_send = deque()
+        self._events_in_flight = deque()
+        self._event_seq = 0
+        self._event_stream = "run"
         self._last_preview_image_s = 0.0
         self.cfg = SimpleNamespace(preview_image_hz=30.0)
 

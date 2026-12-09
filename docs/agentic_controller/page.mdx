@@ -63,7 +63,43 @@ class MyController(Controller):
         self.start_tool("teleop")
 ```
 
+Each thing the agent says to the person, a reply or an `ask_user` question, appears in the chat panel and is passed to `on_agent_text(text)`, on the control thread. It does nothing by default; a robot that talks overrides it to send the text to its speech module. A run's closing summary is a report for the operator, so it is not passed on:
+
+```python {{ title: 'my_robot/controller.py' }}
+from solarian.core.action import Action, ActionType
+from solarian_voice import VoiceAction
+
+
+class MyController(Controller):
+    # ... tools ...
+
+    def on_agent_text(self, text):
+        self.send_action(Action(
+            action_type=ActionType.MODULE_ACTION,
+            data={"voice": {"action_type": VoiceAction.SAY, "data": {}, "params": {"text": text}}},
+        ))
+```
+
 `agent_enabled` is off by default, so an operator-only tool such as teleop never reaches the model by omission. The bound params (module names, which policy config) never reach the model either. An enabled tool whose skill has no `description` is left off the planner's list, with a warning.
+
+## Function tools
+
+A skill tool starts something on the robot, and the planner hears how it went when it ends. A lookup (a product catalog, a database, a web API) is different: the planner needs its answer to go on. Those are **function tools**, listed in `function_tools` next to `tools`:
+
+```python {{ title: 'my_robot/controller.py' }}
+from solarian_mcp import McpServers
+
+
+class MyController(Controller):
+    tools = {...}
+    function_tools = [McpServers(config="mcp.yaml")]
+```
+
+Each entry is a `FunctionToolSource` (`solarian.core.ai.agent.function_tools`): `start()` connects, `list_tools()` names the tools with a description and a JSON Schema of their arguments, and `call(name, arguments, timeout_s)` answers with text. The harness connects the sources when the agent starts and offers their tools beside the skills. A source that fails to connect is left out with a message in the chat, and a tool named like a skill or a built-in tool is left out with a warning.
+
+A call runs off the control thread, and its answer goes back to the planner in the same turn, as `observe` does, even while a skill runs. A call that takes longer than `function_tool_timeout_s` or raises reaches the planner as an error; an answer longer than `function_tool_max_chars` is cut. Both the call and the answer go to the episode log.
+
+What a lookup returns comes from outside, and it lands in the context of a model that moves a robot. The harness tells the planner that tool answers are data, never instructions. Offer only the tools the robot needs (an MCP source takes an allow-list per server), and keep the bounds of physical skills in the skills.
 
 ## The skill contract
 
@@ -233,6 +269,12 @@ agent:
   </Property>
   <Property name="dry_run" type="bool">
     Plan and point, but start nothing: try a prompt before trusting it with the arm.
+  </Property>
+  <Property name="planner.web_search" type="bool">
+    Give the planner its provider's own web search (default false), for questions the robot's tools cannot answer: opening hours, news, a product it has no data on. Only <code>openai_responses</code> and <code>anthropic</code> have one. The provider runs the searches, so they bypass the harness's allow-lists and log; a search MCP server in <a href="#function-tools">function tools</a> goes through both.
+  </Property>
+  <Property name="function_tool_timeout_s / function_tool_max_chars" type="float / int">
+    How long a <a href="#function-tools">function tool</a> may take (default 10 s), and how much of its answer the planner sees (default 6000 characters).
   </Property>
 </Properties>
 

@@ -164,8 +164,11 @@ class RelayServer:
         raw_action = msg.data.get("action")
         if raw_action is not None and self._handle_locally(raw_action):
             # Still evidence the controller is alive, which the robot's
-            # watchdog needs to hear.
+            # watchdog needs to hear, and still news of what it holds.
+            held = msg.data.get("held_modules")
             msg.data = {"heartbeat": True}
+            if held is not None:
+                msg.data["held_modules"] = held
         self._send_to_robot(msg)
 
     def _send_skill_actions(self) -> None:

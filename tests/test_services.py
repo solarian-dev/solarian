@@ -1,6 +1,7 @@
 """Services and server-hosted skills: routing, transport, and the processor."""
 
 import logging
+import queue
 import sys
 import threading
 import time
@@ -88,6 +89,17 @@ def test_relay_applies_a_service_start_for_a_field_it_computes():
     assert proc.calls == [("start", {"point": [3, 4]})]
     (sent,) = relay.robot_cmd_sender.sent
     assert sent.data == {"heartbeat": True}, "the robot's watchdog still hears the controller"
+
+
+def test_a_handled_action_still_tells_the_robot_what_the_controller_holds():
+    relay = _relay({("cam", "bbox"): _Proc()})
+    msg = _controller_msg(ActionType.START_SERVICE, {"module": "cam", "field": "bbox", "params": {}})
+    msg.data["held_modules"] = {"pose": ["right_arm"]}
+
+    relay._relay_controller_message(msg.serialize())
+
+    (sent,) = relay.robot_cmd_sender.sent
+    assert sent.data == {"heartbeat": True, "held_modules": {"pose": ["right_arm"]}}
 
 
 def test_relay_forwards_a_service_action_for_a_robot_field():
@@ -184,6 +196,45 @@ def test_robot_reads_every_queued_message_and_batches_in_order():
 
     assert [a.data["arm"]["n"] for a in actions] == [0, 1, 2]
     assert robot.get_actions() == []
+
+
+class _Idle(Skill):
+    execution_place = ExecutionPlace.ROBOT
+
+    def control_step(self, dt):
+        return None
+
+
+def test_robot_side_skills_learn_what_every_other_skill_holds():
+    robot = Robot.__new__(Robot)
+    robot._action_latency = LatencyEma()
+    robot._last_command_ns = None
+    robot._remote_holders = {}
+    robot._posted_holders = None
+    robot.action_socket = _Socket(
+        [Message(data={"heartbeat": True, "held_modules": {"head_pose": ["head"]}}), Message(data={"actions": []})]
+    )
+    body = _Idle(name="body_language", params={"head": "head", "right_arm": "right_arm"})
+    walk = _Idle(name="walk", params={"base": "base"})
+    robot._local_skills = {"body_language": body, "walk": walk}
+    for skill in (body, walk):
+        skill.event_inbox = queue.Queue()
+
+    robot.get_actions()
+    robot._post_held_modules()
+    robot._post_held_modules()
+    body.step()
+    walk.step()
+
+    assert robot._remote_holders == {"head_pose": ["head"]}, "a message without the field keeps the last"
+    assert body.held_modules == {"head", "base"}, "a skill claiming nothing sees every holder"
+    assert walk.held_modules == {"head"}, "a skill does not count what it holds itself"
+    assert body.event_inbox.empty(), "an unchanged set is not posted again"
+
+    robot._remote_holders = {}
+    robot._post_held_modules()
+    body.step()
+    assert body.held_modules == {"base"}
 
 
 def test_a_relay_batch_alone_does_not_feed_the_watchdog():

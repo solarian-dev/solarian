@@ -198,7 +198,7 @@ def test_a_module_the_robot_runs_again_is_usable_again():
 def test_the_agent_is_not_offered_tools_bound_to_a_disabled_module(monkeypatch):
     import solarian.core.ai.agent as agent
 
-    monkeypatch.setattr(agent, "AgentHarness", lambda host, cfg, tools: tools)
+    monkeypatch.setattr(agent, "AgentHarness", lambda host, cfg, tools, function_tools: tools)
     ctrl = TeleopCtrl()
     ctrl.cfg = SimpleNamespace(agent=object())
     ctrl.disabled_modules = {RIGHT_GRIPPER}

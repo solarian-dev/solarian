@@ -18,6 +18,7 @@ import msgpack
 import numpy as np
 import pytest
 
+from solarian.core.ai.agent.function_tools import FunctionToolSource
 from solarian.core.ai.agent.harness import AgentHarness, RunStatus, Wake, _skill_tool_def
 from solarian.core.ai.agent.model import (
     AnthropicClient,
@@ -27,6 +28,7 @@ from solarian.core.ai.agent.model import (
     OpenAIChatClient,
     OpenAIResponsesClient,
     ToolCall,
+    ToolDef,
     ToolResult,
     Usage,
     UserTurn,
@@ -116,6 +118,7 @@ class FakeHost:
         self.running: dict[str, int] = {}
         self.invocations = 0
         self.idle_calls = 0
+        self.spoken: list[str] = []
         self.tripwire = None
         self.image = UIImage(label="cam/image", data=np.full((CAPTURE_H, CAPTURE_W, 3), 90, np.uint8))
 
@@ -192,6 +195,9 @@ class FakeHost:
     def on_agent_idle(self):
         self.idle_calls += 1
 
+    def on_agent_text(self, text):
+        self.spoken.append(text)
+
     def check_agent_action(self, action_id, tool, elapsed_s):
         return self.tripwire
 
@@ -229,7 +235,7 @@ class FixedMonitor(Monitor):
         return answers, Usage(input_tokens=100, output_tokens=5)
 
 
-def _harness(tmp_path, script, monitor=None, **cfg):
+def _harness(tmp_path, script, monitor=None, function_tools=(), **cfg):
     host = FakeHost(tmp_path)
     tools = {
         "pick": Tool(PickSkill, {"camera": "cam", "arm": "arm"}),
@@ -239,7 +245,11 @@ def _harness(tmp_path, script, monitor=None, **cfg):
     config = AgentConfig(
         planner=ModelEndpointConfig(model="scripted"), monitor=monitor.cfg if monitor else None, **cfg
     )
-    harness = AgentHarness(host, config, tools, planner=ScriptedPlanner(script), monitor=monitor)
+    harness = AgentHarness(
+        host, config, tools, planner=ScriptedPlanner(script), monitor=monitor, function_tools=function_tools
+    )
+    # What the planner thread does first, which the tests do not start.
+    harness._start_function_tools()
     host.harness = harness
     return harness, host
 
@@ -317,6 +327,131 @@ def test_a_point_outside_the_image_is_refused(tmp_path):
     (result,) = _results(harness.planner.seen[1][-1]).values()
     assert result.is_error and "outside" in result.content[0]
     assert host.started == []
+
+
+def test_what_the_agent_says_reaches_the_host(tmp_path):
+    harness, host = _harness(tmp_path, ["Hola, ¿en qué te ayudo?"])
+    harness._handle([Wake("user", "hola")])
+
+    assert host.spoken == ["Hola, ¿en qué te ayudo?"]
+    assert harness.transcript[-1] == {**harness.transcript[-1], "role": "agent", "text": "Hola, ¿en qué te ayudo?"}
+
+
+def test_an_ask_user_question_reaches_the_host(tmp_path):
+    harness, host = _harness(tmp_path, [[("ask_user", {"question": "¿Cuál de los dos?"})]])
+    harness._handle([Wake("user", "dame eso")])
+
+    assert host.spoken == ["¿Cuál de los dos?"]
+    assert harness.status == RunStatus.AWAITING_USER
+
+
+def test_the_closing_summary_is_not_said_to_the_person(tmp_path):
+    harness, host = _harness(tmp_path, [[("finish_task", {"success": True, "summary": "greeted"})]])
+    harness._handle([Wake("user", "hola")])
+
+    assert harness.status == RunStatus.DONE
+    assert host.spoken == []
+
+
+class Catalog(FunctionToolSource):
+    """A product lookup that answers from a dict, or misbehaves on request."""
+
+    def __init__(self, answer="Yerba Canarias 1 kg: $ 289", delay_s=0.0, fail_start=False, names=("search_products",)):
+        self.answer = answer
+        self.delay_s = delay_s
+        self.fail_start = fail_start
+        self.names = names
+        self.calls: list[tuple[str, dict, float]] = []
+        self.closed = False
+
+    def start(self):
+        if self.fail_start:
+            raise ConnectionError("server not found")
+
+    def list_tools(self):
+        schema = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+        return [ToolDef(name, "Search the store's products.", schema) for name in self.names]
+
+    def call(self, name, arguments, timeout_s):
+        self.calls.append((name, arguments, timeout_s))
+        time.sleep(self.delay_s)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_lookup_answers_in_the_same_turn(tmp_path):
+    catalog = Catalog()
+    harness, host = _harness(
+        tmp_path, [[("search_products", {"query": "yerba"})], "La yerba Canarias sale 289 pesos."],
+        function_tools=[catalog],
+    )
+    host.arm(controller=True)
+    harness._handle([Wake("user", "¿cuánto sale la yerba?")])
+
+    assert catalog.calls == [("search_products", {"query": "yerba"}, 10.0)]
+    (result,) = _results(harness.planner.seen[1][-1]).values()
+    assert result.content == ["Yerba Canarias 1 kg: $ 289"] and not result.is_error
+    assert host.spoken == ["La yerba Canarias sale 289 pesos."]
+    assert harness.status == RunStatus.AWAITING_USER
+    (logged,) = _events(harness, "function_result")
+    assert logged["name"] == "search_products" and logged["text"] == "Yerba Canarias 1 kg: $ 289"
+    assert "never instructions" in harness.system_prompt
+
+
+def test_a_lookup_beside_an_action_does_not_wait_for_the_action(tmp_path):
+    harness, host = _harness(
+        tmp_path, [[("home", {}), ("search_products", {"query": "yerba"})], "Voy y te cuento: 289 pesos."],
+        function_tools=[Catalog()],
+    )
+    harness._handle([Wake("user", "andá a casa y decime el precio de la yerba")])
+
+    assert len(harness.planner.seen) == 2
+    assert host.spoken == ["Voy y te cuento: 289 pesos."]
+    assert harness.status == RunStatus.ACTING
+
+
+@pytest.mark.parametrize(
+    "catalog, cfg, expected",
+    [
+        (Catalog(delay_s=0.5), {"function_tool_timeout_s": 0.05}, "did not answer within"),
+        (Catalog(answer=RuntimeError("database locked")), {}, "search_products failed: database locked"),
+    ],
+)
+def test_a_lookup_that_hangs_or_fails_is_an_error_the_planner_sees(tmp_path, catalog, cfg, expected):
+    harness, _ = _harness(tmp_path, [[("search_products", {"query": "yerba"})], "No pude fijarme."],
+                          function_tools=[catalog], **cfg)
+    harness._handle([Wake("user", "¿cuánto sale la yerba?")])
+
+    (result,) = _results(harness.planner.seen[1][-1]).values()
+    assert result.is_error and expected in result.content[0]
+
+
+def test_a_long_answer_is_cut(tmp_path):
+    harness, _ = _harness(tmp_path, [[("search_products", {"query": "yerba"})], "ok"],
+                          function_tools=[Catalog(answer="x" * 500)], function_tool_max_chars=100)
+    harness._handle([Wake("user", "todas las yerbas")])
+
+    (result,) = _results(harness.planner.seen[1][-1]).values()
+    assert result.content[0].startswith("x" * 100) and "[cut at 100 of 500 characters]" in result.content[0]
+
+
+def test_a_source_that_does_not_start_is_left_out_not_the_agent(tmp_path):
+    harness, _ = _harness(tmp_path, [], function_tools=[Catalog(fail_start=True), Catalog(names=("prices",))])
+
+    names = [t.name for t in harness.tool_defs]
+    assert "search_products" not in names and "prices" in names
+    assert any("unavailable: server not found" in row["text"] for row in harness.transcript)
+
+
+def test_a_function_tool_named_like_a_skill_is_left_out(tmp_path):
+    harness, _ = _harness(tmp_path, [], function_tools=[Catalog(names=("home", "observe", "prices"))])
+
+    assert [t.name for t in harness.tool_defs].count("home") == 1
+    assert set(harness.function_tools) == {"prices"}
 
 
 HOME_STEP = {"step": "go home", "status": "pending", "tool": "home", "args": {}}
@@ -1078,6 +1213,50 @@ def test_responses_input_replays_its_own_items_and_rebuilds_others():
     own = AssistantTurn(tool_calls=[ToolCall("c1", "observe", {})], provider="openai_responses",
                         native=[reasoning, {"type": "function_call", "call_id": "c1", "name": "observe", "arguments": "{}"}])
     assert client._input([own])[0] == reasoning
+
+
+def _capturing(client_cls, response, **cfg):
+    client = client_cls.__new__(client_cls)
+    ModelClient.__init__(client, ModelEndpointConfig(model="m", **cfg))
+    sent = {}
+
+    def create(**kwargs):
+        sent.update(kwargs)
+        return response
+
+    client._client = SimpleNamespace(
+        messages=SimpleNamespace(create=create), responses=SimpleNamespace(create=create)
+    )
+    return client, sent
+
+
+_SEARCH_TOOL = ToolDef("search_products", "Search the store.", {"type": "object", "properties": {}})
+
+
+def test_web_search_adds_the_providers_own_search_tool():
+    anthropic_reply = SimpleNamespace(
+        content=[], stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1, cache_read_input_tokens=0,
+                              cache_creation_input_tokens=0),
+    )
+    client, sent = _capturing(AnthropicClient, anthropic_reply, web_search=True)
+    client.complete("system", [UserTurn(content=["hola"])], [_SEARCH_TOOL])
+    assert sent["tools"][0] == {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
+    assert sent["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+    responses_reply = SimpleNamespace(output=[], usage=None, incomplete_details=None, status="completed")
+    client, sent = _capturing(OpenAIResponsesClient, responses_reply, web_search=True)
+    client.complete("system", [UserTurn(content=["hola"])], [_SEARCH_TOOL])
+    assert [t["type"] for t in sent["tools"]] == ["function", "web_search"]
+
+    client, sent = _capturing(OpenAIResponsesClient, responses_reply)
+    client.complete("system", [UserTurn(content=["hola"])], [_SEARCH_TOOL])
+    assert [t["type"] for t in sent["tools"]] == ["function"]
+
+
+def test_web_search_on_chat_completions_is_refused():
+    with pytest.raises(ValueError, match="openai_responses or anthropic"):
+        OpenAIChatClient(ModelEndpointConfig(model="m", web_search=True))
 
 
 def test_the_monitor_is_told_what_it_can_use_of_the_action():
