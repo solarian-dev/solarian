@@ -412,6 +412,9 @@ class StatusBoard:
             self._mp_q.cancel_join_thread()
             self._log_q = get_log_queue()
             self._log_buf = LogBuffer(maxlen=1500)
+            # The panel shows the last few records only; SOLARIAN_LOG_FILE keeps all of them.
+            log_path = os.environ.get("SOLARIAN_LOG_FILE")
+            self._log_file = open(log_path, "a", buffering=1, encoding="utf-8") if log_path else None
             self._creator_pid = os.getpid()
             self._stop_event = threading.Event()
             self._stopped_event = threading.Event()
@@ -602,7 +605,11 @@ class StatusBoard:
                 self._store(k, v)
         except queue.Empty:
             pass
-        return self._log_buf.drain(self._log_q)
+        new = self._log_buf.drain(self._log_q)
+        if self._log_file is not None:
+            for rec in new:
+                self._log_file.write(LogBuffer.format_plain(rec) + "\n")
+        return new
 
     def ui_loop(self):
         try:

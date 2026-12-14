@@ -86,6 +86,11 @@ class LogBuffer:
         return new
 
     @staticmethod
+    def format_plain(rec: "LogRecord") -> str:
+        ts = datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        return f"{ts} {logging.getLevelName(rec.level)[:4]:<4} [pid {rec.pid}] {rec.name}: {rec.message}"
+
+    @staticmethod
     def format_record(rec: "LogRecord") -> Text:
         ts = datetime.fromtimestamp(rec.timestamp).strftime("%H:%M:%S.%f")[:-3]
         lvl = logging.getLevelName(rec.level)[:4]
