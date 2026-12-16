@@ -242,7 +242,7 @@ class PreviewDecoder:
         stream carries out of band, put in front of a keyframe.
         """
         frame = self.feed(data, seq=seq, key=key, refresh=refresh, extradata=extradata)
-        return None if frame is None else _picture(frame, bgr)
+        return None if frame is None else to_array(frame, bgr=bgr)
 
     def feed(
         self, data: bytes, *, seq: int, key: bool, refresh: int = 0, extradata: bytes | None = None
@@ -274,7 +274,8 @@ class PreviewDecoder:
         return frames[-1] if frames else None
 
 
-def _picture(frame: av.VideoFrame, bgr: bool) -> np.ndarray:
+def to_array(frame: av.VideoFrame, *, bgr: bool = False) -> np.ndarray:
+    """A decoded frame as a 3-channel RGB (or BGR) array."""
     # PyAV before 12 has no colorspace; a stream that does not declare one is
     # BT.601 by FFmpeg's own default. OpenCV's conversion is BT.601 limited
     # range only: full range (yuvj420p) and BT.709 go through swscale.
@@ -345,7 +346,7 @@ class VideoReceiver:
             if frame is None:
                 out.pop(module_name)
                 continue
-            image = _picture(frame, bool(header.get("bgr")))
+            image = to_array(frame, bgr=bool(header.get("bgr")))
             height, width = header.get("shape") or image.shape[:2]
             out[module_name] = {**module_data, field_name: {**field, "value": image[:height, :width]}}
         return out

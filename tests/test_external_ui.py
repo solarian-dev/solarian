@@ -257,3 +257,204 @@ def test_image_frames_are_rate_limited():
 
     assert len(first) == 1
     assert second == [], "the second frame lands inside the 1 fps image budget"
+
+
+# --- viewers that confirm frames and decode video ---------------------------
+
+
+def _frame(t_ns: int, image: np.ndarray | None = None, agent: dict | None = None) -> UISnapshot:
+    snapshot = _snapshot()
+    snapshot.t_ns = t_ns
+    if image is not None:
+        snapshot.images[0].data = image
+        snapshot.images[0].timestamp = 100.0 + t_ns / 1000
+    snapshot.agent = agent
+    return snapshot
+
+
+def _moving(i: int) -> np.ndarray:
+    image = np.zeros((48, 64, 3), dtype=np.uint8)
+    image[:, :, 0] = np.linspace(0, 255, 64, dtype=np.uint8)
+    image[10:30, (i * 3) % 50 : (i * 3) % 50 + 12] = 230
+    return image
+
+
+async def _viewer(ui: ExternalUI, **auth):
+    connection = await websockets.connect(_url(ui))
+    await connection.send(msgpack.packb({"type": "auth", "data": {"token": "s3cret", **auth}}))
+    await connection.recv()  # hello
+    await asyncio.sleep(0.1)
+    return connection
+
+
+async def _next(connection, kind="snapshot", timeout=5.0) -> dict:
+    while True:
+        message = msgpack.unpackb(await asyncio.wait_for(connection.recv(), timeout))
+        if message["type"] == kind:
+            return message["data"]
+
+
+def _served(**kwargs) -> ExternalUI:
+    """No picture rate cap: a localhost round trip can be shorter than any cap's period."""
+    return ExternalUI(bind=f"127.0.0.1:{_free_port()}", token="s3cret", image_fps=0, hello=HELLO, **kwargs)
+
+
+async def _confirm(connection, seq: int) -> None:
+    await connection.send(msgpack.packb({"type": "frame_ack", "data": {"seq": seq}}))
+
+
+def test_a_confirming_viewer_has_at_most_n_snapshots_unconfirmed():
+    ui = _served(frames_in_flight=2)
+
+    async def scenario():
+        async with await _viewer(ui, frame_acks=True) as connection:
+            received = []
+            for t in (1, 2, 3, 4, 5):
+                ui.render(_frame(t))
+                await asyncio.sleep(0.05)
+            received.append(await _next(connection))
+            received.append(await _next(connection))
+            with pytest.raises(asyncio.TimeoutError):
+                await _next(connection, timeout=0.3)
+            await _confirm(connection, 1)
+            received.append(await _next(connection))
+            return received
+
+    try:
+        first, second, after_ack = asyncio.run(scenario())
+    finally:
+        ui.close()
+    assert [first["seq"], second["seq"], after_ack["seq"]] == [1, 2, 3]
+    assert (first["t_ns"], second["t_ns"]) == (1, 2)
+    assert after_ack["t_ns"] == 5, "what arrived while it waited merged into the latest"
+
+
+def _decoder(chunk: dict):
+    """What a browser's VideoDecoder does with the avcC description."""
+    import av
+
+    ctx = av.CodecContext.create("h264", "r")
+    ctx.extradata = chunk["description"]
+    return ctx
+
+
+def test_a_video_viewer_gets_a_stream_of_its_own_from_an_idr():
+    ui = _served()
+
+    async def scenario():
+        async with await _viewer(ui, frame_acks=True, video=["h264"]) as first:
+            chunks = []
+            for i in range(3):
+                ui.render(_frame(i + 1, _moving(i)))
+                chunks.append((await _next(first))["images"][0])
+                await _confirm(first, i + 1)
+            await first.send(msgpack.packb({"type": "request_keyframe", "data": {"label": "cam/rgb"}}))
+            await asyncio.sleep(0.1)
+            ui.render(_frame(4, _moving(3)))
+            chunks.append((await _next(first))["images"][0])
+            async with await _viewer(ui, frame_acks=True, video=["h264"]) as late:
+                ui.render(_frame(5, _moving(4)))
+                joined = (await _next(late))["images"][0]
+            return chunks, joined
+
+    try:
+        chunks, joined = asyncio.run(scenario())
+    finally:
+        ui.close()
+    assert "jpeg" not in chunks[0]
+    assert [c["video"]["key"] for c in chunks] == [True, False, False, True], "an IDR first, and on request"
+    assert chunks[0]["video"]["codec"].startswith("avc1.") and "description" not in chunks[1]["video"]
+    assert chunks[0]["t"] == pytest.approx(100.001), "the capture time, to age the frame by"
+    decoder = _decoder(chunks[0]["video"])
+    import av
+
+    pictures = [f for c in chunks[:3] for f in decoder.decode(av.Packet(c["video"]["data"]))]
+    assert [p.width for p in pictures] == [64, 64, 64], "length-prefixed chunks a WebCodecs decoder reads"
+    assert joined["video"]["key"] and joined["video"]["description"], "a new viewer starts at an IDR of its own"
+
+
+def test_a_viewer_that_does_not_decode_video_gets_jpeg():
+    ui = _served()
+
+    async def scenario():
+        async with await _viewer(ui, frame_acks=True) as connection:
+            ui.render(_frame(1, _moving(0)))
+            return (await _next(connection))["images"][0]
+
+    try:
+        image = asyncio.run(scenario())
+    finally:
+        ui.close()
+    assert image["jpeg"][:2] == b"\xff\xd8" and "video" not in image
+
+
+def test_a_jpeg_only_controller_sends_no_video():
+    ui = _served(video="jpeg")
+
+    async def scenario():
+        async with await _viewer(ui, frame_acks=True, video=["h264"]) as connection:
+            ui.render(_frame(1, _moving(0)))
+            return (await _next(connection))["images"][0]
+
+    try:
+        image = asyncio.run(scenario())
+    finally:
+        ui.close()
+    assert "jpeg" in image and "video" not in image
+
+
+def test_a_confirming_viewer_is_sent_each_picture_once():
+    ui = _served()
+    still = _moving(0)
+
+    async def scenario():
+        frames = []
+        async with await _viewer(ui, frame_acks=True) as confirming, await _viewer(ui) as plain:
+            for t, image in ((1, still), (2, still), (3, _moving(1))):
+                ui.render(_frame(t, image))
+                frames.append(((await _next(confirming))["images"], (await _next(plain))["images"]))
+                await _confirm(confirming, t)
+        return frames
+
+    try:
+        frames = asyncio.run(scenario())
+    finally:
+        ui.close()
+    assert [len(confirming) for confirming, _ in frames] == [1, 0, 1], "the same camera frame goes once"
+    assert [len(plain) for _, plain in frames] == [1, 1, 1], "a client that does not keep it gets it every time"
+
+
+def test_the_agent_goes_to_a_confirming_viewer_only_when_it_changed():
+    ui = _served()
+    agents = [{"version": 1, "status": "idle"}, {"version": 1, "status": "idle"}, {"version": 2, "status": "acting"}]
+
+    async def scenario():
+        frames = []
+        async with await _viewer(ui, frame_acks=True) as confirming, await _viewer(ui) as plain:
+            for t, agent in enumerate(agents, start=1):
+                ui.render(_frame(t, agent=agent))
+                frames.append((await _next(confirming), await _next(plain)))
+                await _confirm(confirming, t)
+        return frames
+
+    try:
+        frames = asyncio.run(scenario())
+    finally:
+        ui.close()
+    assert [c.get("agent", "kept") for c, _ in frames] == [agents[0], "kept", agents[2]]
+    assert [p["agent"] for _, p in frames] == agents
+
+
+def test_a_clock_ping_is_answered_with_the_synced_time(ui):
+    from solarian.core.clock_sync import synced_time_ns
+
+    async def scenario():
+        async with await _viewer(ui) as connection:
+            before = synced_time_ns()
+            await connection.send(msgpack.packb({"type": "clock_ping", "data": {"t": 12.5}}))
+            pong = await _next(connection, "clock_pong")
+            return before, pong, synced_time_ns()
+
+    before, pong, after = asyncio.run(scenario())
+    assert pong["t"] == 12.5 and before <= pong["server_ns"] <= after
+    assert ui.poll() == [], "a viewer's own command never reaches the controller"

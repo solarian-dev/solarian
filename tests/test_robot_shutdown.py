@@ -109,6 +109,7 @@ def test_start_releases_only_the_connections_a_child_process_reopens(monkeypatch
         cfg=SimpleNamespace(connection=None),
         _assign_own_cores=lambda: None,
         _open_recorder=lambda: None,
+        _open_packet_rings=lambda: None,
         _init_sockets=lambda: None,
         on_start=lambda: None,
         _observation_sender=lambda: None,

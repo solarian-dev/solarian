@@ -732,10 +732,21 @@ class ControllerConfig(BaseModel):
     #: Shared secret an ``external`` UI client must present. Unset accepts any
     #: connection that can reach ``ui_bind``.
     ui_token: str | None = None
-    #: Cap on external-UI frames that carry camera images. Dashboard frames are
-    #: not throttled; JPEG is the expensive part. The picture itself is the
-    #: JPEG the robot already sent, at that JPEG's size and quality.
+    #: Cap on external-UI frames that carry camera images, per viewer.
+    #: Dashboard frames are not throttled; pictures are the expensive part.
     ui_image_fps: int = 15
+    #: How an ``external`` UI sends camera pictures to a viewer that decodes
+    #: video: ``h264``, a stream of its own per camera at the camera's full
+    #: resolution, or ``jpeg``. A viewer that does not decode video gets JPEG
+    #: either way, the robot's own where the frame arrived as one.
+    ui_video: Literal["h264", "jpeg"] = "h264"
+    #: Ceiling of each viewer's ``h264`` stream of each camera, in kbit/s.
+    ui_video_bitrate_kbps: int = Field(default=1500, ge=50)
+    #: Snapshots a viewer that confirms them may have unconfirmed. At the limit
+    #: it is sent nothing until it catches up, so on a slow connection the
+    #: frame rate drops rather than frames arriving late. Three allow about
+    #: 15 fps over a 200 ms round trip.
+    ui_frames_in_flight: int = Field(default=3, ge=1)
     #: Names of declared modules whose device is sampled by the UI instead of by
     #: this process, replaced at construction by a
     #: :class:`~solarian.core.remote_input_module.RemoteInputModule`. The way a

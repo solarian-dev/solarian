@@ -1150,6 +1150,18 @@ def test_the_ui_state_crosses_msgpack(tmp_path):
     assert harness.view_image().jpeg[:2] == b"\xff\xd8"
 
 
+def test_the_ui_state_version_changes_only_with_the_state(tmp_path):
+    """A browser is sent the transcript again only when the version moves."""
+    harness, _ = _harness(tmp_path, [[PICK_AT_CENTRE]])
+    idle = harness.ui_state()["version"]
+
+    assert harness.ui_state()["version"] == idle
+    harness._handle([Wake("user", "pick it")])
+    acting = harness.ui_state()["version"]
+    assert acting > idle
+    assert harness.ui_state()["version"] == acting
+
+
 def test_merge_copies_episode_logs_into_the_robots_session(tmp_path):
     """Both sides share the session directory name, so it is the join key."""
     root = tmp_path / "recordings" / "controller"

@@ -504,6 +504,10 @@ class AgentHarness:
         self.plan: list[dict] = []
         self.transcript: deque[dict] = deque(maxlen=_TRANSCRIPT_LIMIT)
         self.actions: list[AgentAction] = []
+        #: The last :meth:`ui_state` and its version, which changes only when
+        #: the state does, so a remote UI is sent the transcript once per change.
+        self._ui_state: dict | None = None
+        self._ui_version = 0
         self.task = ""
         #: ``<session dir>/<episode dir>`` the run's log starts in; ``None`` while
         #: the controller has logged no episode, and nothing of the run is kept.
@@ -622,7 +626,7 @@ class AgentHarness:
 
     def ui_state(self) -> dict:
         with self._lock:
-            return {
+            state = {
                 "enabled": True,
                 "status": self.status.value,
                 "task": self.task,
@@ -635,6 +639,12 @@ class AgentHarness:
                 "transcript": list(self.transcript),
                 "usage": self._usage(),
             }
+            # Compared whole rather than bumped where each field changes: a
+            # change a bump was missed for would never reach the browser.
+            if state != self._ui_state:
+                self._ui_state = state
+                self._ui_version += 1
+            return {**state, "version": self._ui_version}
 
     def _usage(self) -> dict:
         """Per model: which one, how many calls this run, and the tokens they took."""

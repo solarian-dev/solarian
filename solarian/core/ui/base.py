@@ -76,7 +76,8 @@ class UIImage:
     already encoded — the bytes that arrived from the robot — and a front end
     that sends a picture sends those rather than encoding ``data``. ``masks``
     are ``HxW`` 0/1 arrays the size of ``data``. ``bbox_texts`` has one entry
-    per box: the text written by it, or None.
+    per box: the text written by it, or None. ``timestamp`` is when the frame
+    was captured, in seconds on the synced clock, where it is known.
     """
 
     label: str
@@ -85,6 +86,7 @@ class UIImage:
     masks: list = field(default_factory=list)
     bbox_texts: list = field(default_factory=list)
     jpeg: bytes | None = None
+    timestamp: float | None = None
 
 
 @dataclass

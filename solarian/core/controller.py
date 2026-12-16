@@ -854,6 +854,7 @@ class Controller(EventHost, ABC):
                     masks=masks,
                     bbox_texts=bbox_texts,
                     jpeg=field_data._jpeg,
+                    timestamp=field_data.timestamp,
                 )
             )
         return images

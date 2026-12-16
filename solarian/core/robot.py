@@ -717,9 +717,11 @@ class Robot(EventHost, ABC):
             return
         msg = Message()
         msg.robot_timestamp = synced_time_ns()
-        carries_image = _has_image(observation)
         t0 = time.perf_counter()
-        video = self._encode_video(observation) if carries_image else {}
+        video = self._encode_video(observation) if _has_image(observation) else {}
+        # After the encode, which may take out a camera whose packet is not
+        # to hand, and leaves only JPEG-bound images as arrays.
+        carries_image = bool(video) or _has_image(observation)
         observation.compress()
         compress_ms = (time.perf_counter() - t0) * 1000.0
         StatusBoard.set(

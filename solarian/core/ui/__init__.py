@@ -69,6 +69,9 @@ def build_ui(controller) -> ControllerUI:
             token=cfg.ui_token,
             image_fps=cfg.ui_image_fps,
             hello=controller.ui_hello(),
+            video=cfg.ui_video,
+            video_bitrate_kbps=cfg.ui_video_bitrate_kbps,
+            frames_in_flight=cfg.ui_frames_in_flight,
         )
 
     if name == "null":

@@ -51,6 +51,59 @@ _BACKLOG_S = 0.5
 _STATS_PERIOD_S = 2.0
 
 
+class AnnexB:
+    """A demuxed H.264 or H.265 stream's packets as Annex B, the form the wire carries.
+
+    An mp4 file stores length-prefixed NAL units and keeps the parameter sets
+    in an avcC or hvcC record; RTSP and raw elementary streams are Annex B
+    already, with any out-of-band parameter sets in the same form. Parsed by
+    hand rather than with FFmpeg's ``*_mp4toannexb`` filters, which older PyAV
+    releases do not expose.
+    """
+
+    def __init__(self, codec: str, extradata: bytes):
+        #: Bytes in each NAL unit's length prefix; 0 for a stream that is Annex B.
+        self.length_size = 0
+        #: The stream's out-of-band parameter sets, Annex B, for keyframes.
+        self.parameter_sets = extradata
+        if extradata[:1] != b"\x01":
+            return
+        units: list[bytes] = []
+        if codec == "hevc":
+            self.length_size = (extradata[21] & 3) + 1
+            i = 23
+            for _ in range(extradata[22]):
+                count = int.from_bytes(extradata[i + 1 : i + 3], "big")
+                i += 3
+                for _ in range(count):
+                    size = int.from_bytes(extradata[i : i + 2], "big")
+                    units.append(extradata[i + 2 : i + 2 + size])
+                    i += 2 + size
+        else:
+            self.length_size = (extradata[4] & 3) + 1
+            i = 5
+            for _ in range(2):
+                count = extradata[i] & (0x1F if i == 5 else 0xFF)
+                i += 1
+                for _ in range(count):
+                    size = int.from_bytes(extradata[i : i + 2], "big")
+                    units.append(extradata[i + 2 : i + 2 + size])
+                    i += 2 + size
+        self.parameter_sets = b"".join(b"\x00\x00\x00\x01" + unit for unit in units)
+
+    def convert(self, data: bytes) -> bytes:
+        if not self.length_size:
+            return data
+        out = bytearray()
+        i = 0
+        while i + self.length_size <= len(data):
+            size = int.from_bytes(data[i : i + self.length_size], "big")
+            i += self.length_size
+            out += b"\x00\x00\x00\x01" + data[i : i + size]
+            i += size
+        return bytes(out)
+
+
 @dataclass(frozen=True)
 class CameraPacket:
     """One access unit as the camera delivered it."""
