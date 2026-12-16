@@ -21,6 +21,7 @@ from solarian.core import Observation
 from solarian.core.conf_paths import project_path
 from solarian.core.configs import ControllerConfig
 from solarian.core.message import Message
+from solarian.core.relay_resolver import RelayFollower, resolve
 from solarian.core.module import Module
 from solarian.core.remote_input_module import RemoteInputModule
 from solarian.core.clock_sync import (
@@ -92,6 +93,9 @@ _REMOTE_START_RETRY_S = 1.0
 # every tick rather than on a slower timer: teleop is unusable while it is
 # pending, and an episode with a late boundary is worth less than one tick.
 _RECORD_REQUEST_TIMEOUT_S = 3.0
+# Seconds of robot silence after which a relay with a resolver is asked where
+# it is now, when the link sets no link_timeout_s of its own.
+_ROBOT_SILENCE_S = 5.0
 
 @dataclass
 class SkillRecord:
@@ -103,6 +107,9 @@ class SkillRecord:
     status: SkillStatus = SkillStatus.RUNNING
     skill_id: int | None = None
     modules: set[str] = field(default_factory=set)
+    #: A remote skill's ``START_SKILL``, sent again to a robot that restarted.
+    start: Action | None = None
+    ends_by_itself: bool = True
 
 
 def _deep_merge_module_actions(base: dict, overlay: dict) -> dict:
@@ -161,22 +168,14 @@ class Controller(EventHost, ABC):
         #: connected to (to read sensors, say) never has one.
         self.ui: ControllerUI | None = None
         
-        # action socket
-        self.action_socket = self.context.socket(zmq.PUSH)
-        self.action_socket.setsockopt(zmq.CONFLATE, 1)
-        self.action_socket.setsockopt(zmq.LINGER, 0)
-        curve.apply_client(self.action_socket, self.cfg.connection, "controller actions")
-        self.action_socket.connect(f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.action_receiver_port}")
-        
-        # Image subscription
-        # Not CONFLATE: each message carries only the modules that advanced,
-        # so keeping only the newest would drop frames behind joint updates.
-        self.state_socket = self.context.socket(zmq.SUB)
-        self.state_socket.setsockopt(zmq.RCVHWM, 8)
-        self.state_socket.setsockopt(zmq.SUBSCRIBE, b"")
-        self.state_socket.setsockopt(zmq.LINGER, 0)
-        curve.apply_client(self.state_socket, self.cfg.connection, "controller state")
-        self.state_socket.connect(f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.state_sender_port}")
+        self.cfg.connection = resolve(self.cfg.connection)
+        #: Asks where a hosted relay went once the robot's state stops
+        #: arriving; each socket is redialed on the thread that uses it.
+        self._relay = RelayFollower(cfg, lambda: self.running and self._robot_silent(), self.sync_clock)
+        self._action_generation = self._state_generation = 0
+        self.action_socket = self.state_socket = None
+        self._dial_action_socket()
+        self._dial_state_socket()
 
         # Verify connection
         # self._verify_connection()
@@ -493,8 +492,11 @@ class Controller(EventHost, ABC):
             self._adopt_robot_disabled(set(msg.data["disabled_modules"]))
 
         events = msg.data.get("events", ())
-        if events and msg.data.get("event_stream") != self._robot_event_stream:
-            self._robot_event_stream = msg.data.get("event_stream")
+        stream = msg.data.get("event_stream")
+        if stream is not None and stream != self._robot_event_stream:
+            if self._robot_event_stream is not None:
+                self._robot_restarted.set()
+            self._robot_event_stream = stream
             self._robot_event_seq = 0
         for record in events:
             try:
@@ -564,6 +566,9 @@ class Controller(EventHost, ABC):
         messages, not fields.
         """
         msg.data["held_modules"] = self._held_off_robot
+        if self._action_generation != self._relay.generation:
+            self._action_generation = self._relay.generation
+            self._dial_action_socket()
         self.action_socket.send(msg.serialize())
         self._last_send_ns = time.monotonic_ns()
 
@@ -615,13 +620,48 @@ class Controller(EventHost, ABC):
                 f"dropped from its history"
             )
 
+    def _dial_action_socket(self) -> None:
+        """(Re)open the action socket to the relay ``cfg.connection`` names now."""
+        if self.action_socket is not None:
+            self.action_socket.close()
+        self.action_socket = self.context.socket(zmq.PUSH)
+        self.action_socket.setsockopt(zmq.CONFLATE, 1)
+        self.action_socket.setsockopt(zmq.LINGER, 0)
+        curve.apply_client(self.action_socket, self.cfg.connection, "controller actions")
+        self.action_socket.connect(f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.action_receiver_port}")
+
+    def _dial_state_socket(self) -> None:
+        """(Re)open the state subscription to the relay ``cfg.connection`` names now."""
+        if self.state_socket is not None:
+            self.state_socket.close()
+        # Not CONFLATE: each message carries only the modules that advanced,
+        # so keeping only the newest would drop frames behind joint updates.
+        self.state_socket = self.context.socket(zmq.SUB)
+        self.state_socket.setsockopt(zmq.RCVHWM, 8)
+        self.state_socket.setsockopt(zmq.SUBSCRIBE, b"")
+        self.state_socket.setsockopt(zmq.LINGER, 0)
+        curve.apply_client(self.state_socket, self.cfg.connection, "controller state")
+        self.state_socket.connect(f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.state_sender_port}")
+
+    def _robot_silent(self) -> bool:
+        """Whether the robot's state has stopped arriving for longer than its link timeout."""
+        if self._last_state_ns is None:
+            return False
+        timeout_s = self.cfg.connection.link_timeout_s or _ROBOT_SILENCE_S
+        return (time.time_ns() - self._last_state_ns) / 1e9 > timeout_s
+
     def _state_receiver(self):
         """Receive and decode image streams"""
         try:
             while self.running:
+                if self._state_generation != self._relay.generation:
+                    self._state_generation = self._relay.generation
+                    self._dial_state_socket()
                 try:
                     self.get_state() 
                 except zmq.Again:
+                    if self._robot_silent():
+                        self._relay.link_lost()
                     time.sleep(0.001)
         except Exception as e:
             if self._thread_error is None:
@@ -1215,6 +1255,9 @@ class Controller(EventHost, ABC):
         #: Remote skills asked to start whose host has sent no status row for
         #: the run yet, as ``name -> (last_request_t, START_SKILL)``.
         self._remote_starting: dict[str, tuple[float, Action]] = {}
+        #: Set by the state receiver when a new robot run replaces the one this
+        #: controller started its robot skills on; the control thread acts on it.
+        self._robot_restarted = threading.Event()
         self._skill_registry = self._collect_controller_skills()
         #: Each start of a skill is one invocation; this maps a running skill's
         #: name to its invocation, so whoever started it can tell its end from
@@ -1732,6 +1775,8 @@ class Controller(EventHost, ABC):
                 status=SkillStatus.RUNNING,
                 skill_id=skill.skill_id,
                 modules=skill.commanded_module_names(),
+                start=start,
+                ends_by_itself=skill.ends_by_itself,
             )
         else:
             # Every locally-run skill reads its inputs off itself and writes
@@ -1860,6 +1905,34 @@ class Controller(EventHost, ABC):
             if now - last >= _REMOTE_START_RETRY_S:
                 self._remote_starting[name] = (now, start)
                 self._pending_actions.append(start)
+
+    def _rejoin_restarted_robot(self) -> None:
+        """The robot restarted under this controller, and its skills with it.
+
+        A skill that runs until stopped is asked for again, under the same run
+        id, which the new robot has not seen. One that would have ended by
+        itself is over: started again it would redo its task from the start.
+        """
+        restarted, ended = [], []
+        for name, rec in list(self._remote_running.items()):
+            if rec.execution_place is not ExecutionPlace.ROBOT:
+                continue
+            if name in self._remote_stopping:
+                continue
+            if not rec.ends_by_itself and rec.start is not None:
+                self._remote_starting[name] = (-math.inf, rec.start)
+                restarted.append(name)
+            else:
+                self._remote_running.pop(name)
+                self._remote_starting.pop(name, None)
+                self._local_skills.pop(name, None)
+                self._skill_ended(name, SkillStatus.FAILED, "the robot restarted")
+                ended.append(name)
+        logger.warning(
+            "The robot restarted; starting its skills again: %s; ended: %s",
+            ", ".join(restarted) or "none",
+            ", ".join(ended) or "none",
+        )
 
     def _retry_remote_stops(self) -> None:
         """Keep asking the robot to stop a skill until its status says it did.
@@ -2178,6 +2251,9 @@ class Controller(EventHost, ABC):
         if record_request is not None:
             return record_request
 
+        if self._robot_restarted.is_set():
+            self._robot_restarted.clear()
+            self._rejoin_restarted_robot()
         self._retry_remote_starts()
         self._retry_remote_stops()
         self._run_control_calls()

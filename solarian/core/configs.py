@@ -412,6 +412,14 @@ class ConnectionConfig(BaseModel):
     #: stay well under ``link_timeout_s``; a third of it is a reasonable rule, so
     #: one lost heartbeat does not trip the watchdog.
     heartbeat_s: float = 0.5
+    #: Where to ask for the relay's current address, for a relay that can move
+    #: (one Solarian Base hosts). Asked before dialing and again whenever the
+    #: link drops; ``ip``, the ports and ``curve_server_key`` above are then the
+    #: last known answer, dialed when the URL cannot be reached. The answer is
+    #: JSON: ``{"ip": ..., "ports": {<the five port fields>}, "curve_server_key": ...}``.
+    resolve_url: str | None = None
+    #: Bearer token for ``resolve_url``. A credential, like ``curve_secret_key``.
+    resolve_token: str | None = None
 
 class ArchiveConfig(BaseModel):
     """Where a recording side writes its sessions, and how it encodes video.

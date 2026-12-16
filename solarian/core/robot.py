@@ -22,6 +22,7 @@ from solarian.core.clock_sync import (
     format_latency_status,
 )
 from solarian.core.message import Message
+from solarian.core.relay_resolver import RelayFollower, resolve
 from solarian.core.action import Action
 from solarian.core.data import ImageData, set_image_jpeg_quality
 from .module import Module
@@ -293,6 +294,11 @@ class Robot(EventHost, ABC):
         #: yet has no link to have lost.
         self._last_command_ns: int | None = None
         self._link_lost = False
+        #: Asks where a hosted relay went while the link is down; each socket
+        #: is redialed on its own thread once the generation it was dialed at
+        #: falls behind.
+        self._relay = RelayFollower(cfg, lambda: self.running and self._link_lost, self.sync_clock)
+        self._action_generation = self._state_generation = 0
         set_image_jpeg_quality(getattr(cfg, "img_compression_quality", None))
 
         #: Cores this process may use before any reservation narrows it, so
@@ -729,7 +735,9 @@ class Robot(EventHost, ABC):
             self._events_in_flight.popleft()
         if self._events_in_flight:
             msg.data["events"] = [record for _, record in self._events_in_flight]
-            msg.data["event_stream"] = self._event_stream
+        # On every message, not only with events: it is also how a controller
+        # that outlived this robot's predecessor learns to start its skills again.
+        msg.data["event_stream"] = self._event_stream
 
         payload = msg.serialize()
         StatusBoard.set("Obs payload (KB)", round(len(payload) / 1024.0, 1))
@@ -785,6 +793,7 @@ class Robot(EventHost, ABC):
             timeout_s,
         )
         StatusBoard.set("Action link", f"LOST ({silence_s:.1f}s)")
+        self._relay.link_lost()
         self.stop_all_skills(wait=False)
         # Modules mostly run in their own processes, where their bus lives, so
         # the safe state has to be asked for through the action queue like any
@@ -802,6 +811,9 @@ class Robot(EventHost, ABC):
         """
         while self.running:
             try:
+                if self._state_generation != self._relay.generation:
+                    self._state_generation = self._relay.generation
+                    self._dial_state_socket()
                 if self.recorder is not None:
                     # Before the row, so a command and the sample that
                     # followed it are stored in that order. Drained even
@@ -944,6 +956,11 @@ class Robot(EventHost, ABC):
                 self._check_module_health()
                 self._check_action_link()
                 self._reap_stopping_skills()
+                if self._action_generation != self._relay.generation:
+                    self._action_generation = self._relay.generation
+                    poller.unregister(self.action_socket)
+                    self._dial_action_socket()
+                    poller.register(self.action_socket, zmq.POLLIN)
             self.update()
 
             # Same shape as the controller's tick: drain first so handlers run
@@ -1201,6 +1218,8 @@ class Robot(EventHost, ABC):
         self._reap_stopping_skills(force=True)
 
     def connect(self, skip_calibrate: bool = False):
+        # Before anything dials the relay, the forked modules' clock sync included.
+        self.cfg.connection = resolve(self.cfg.connection)
         # Align wall-clock stamps with the relay before accepting actions.
         self.sync_clock()
 
@@ -1264,13 +1283,28 @@ class Robot(EventHost, ABC):
         if self.context is not None:
             return
         self.context = zmq.Context()
+        self._dial_action_socket()
+        self._dial_state_socket()
+        if curve.is_enabled(self.cfg.connection):
+            logger.info(
+                "Robot link is CURVE-encrypted to relay key %s",
+                self.cfg.connection.curve_server_key,
+            )
 
+    def _dial_action_socket(self) -> None:
+        """(Re)open the action socket to the relay ``cfg.connection`` names now."""
+        if self.action_socket is not None:
+            self.action_socket.close(linger=0)
         self.action_socket = self.context.socket(zmq.PULL)
         curve.apply_client(self.action_socket, self.cfg.connection, "robot actions")
         self.action_socket.connect(
             f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.action_sender_port}"
         )
 
+    def _dial_state_socket(self) -> None:
+        """(Re)open the state socket to the relay ``cfg.connection`` names now."""
+        if self.state_socket is not None:
+            self.state_socket.close(linger=0)
         self.state_socket = self.context.socket(zmq.PUB)
         # Not CONFLATE: each message carries only the modules that advanced,
         # so conflating would let a joint-only message replace one carrying
@@ -1281,11 +1315,6 @@ class Robot(EventHost, ABC):
         self.state_socket.connect(
             f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.state_receiver_port}"
         )
-        if curve.is_enabled(self.cfg.connection):
-            logger.info(
-                "Robot link is CURVE-encrypted to relay key %s",
-                self.cfg.connection.curve_server_key,
-            )
 
     # ========= recording ============
     def _open_recorder(self) -> None:

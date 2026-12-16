@@ -499,3 +499,9 @@ class TestEventsOnTheWire:
         )
 
         assert [e.data["key"] for e in ctrl.seen] == ["before", "after"]
+
+    def test_a_new_robot_run_is_noticed_without_events(self):
+        assert not self._controller_receiving({"event_stream": "run1"})._robot_restarted.is_set()
+        assert self._controller_receiving(
+            {"event_stream": "run1"}, {"event_stream": "run2"}
+        )._robot_restarted.is_set()

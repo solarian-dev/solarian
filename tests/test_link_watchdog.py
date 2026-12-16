@@ -16,6 +16,7 @@ import pytest
 from solarian.core.action import ActionType, ModuleAction
 from solarian.core.actuator_module import ActuatorModule
 from solarian.core.configs import ModuleConfig, SafeState
+from solarian.core.relay_resolver import RelayFollower
 from solarian.core.robot import Robot
 from solarian.utils.trajectory_interpolator import ScalarTrajectoryInterpolator
 
@@ -54,13 +55,14 @@ class FakeRobot(Robot):
     """Enough of a robot for the watchdog: no zmq, no shared memory."""
 
     def __init__(self, link_timeout_s: float | None):
-        connection = type("Connection", (), {"link_timeout_s": link_timeout_s})()
+        connection = type("Connection", (), {"link_timeout_s": link_timeout_s, "resolve_url": None})()
         self.cfg = type("Cfg", (), {"connection": connection})()
         self.modules = {"arm": module("arm"), "camera": Camera()}
         self.action_queues = {"arm": FakeQueue(), "camera": FakeQueue()}
         self._local_skills = {}
         self._last_command_ns = None
         self._link_lost = False
+        self._relay = RelayFollower(self.cfg, lambda: False, lambda: None)
         self.stopped_all_skills = 0
 
     def stop_all_skills(self, timeout: float = 5.0, wait: bool = True) -> None:

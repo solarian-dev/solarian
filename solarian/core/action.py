@@ -60,6 +60,12 @@ class ActionType:
     #: Cut torque, so a module parked where it rests stops heating its
     #: motors. Its next motion command takes torque again where it lies.
     RELAX = 22
+    #: Move a mobile base at a body twist until the next command, or stop once
+    #: the base's ``command_timeout_s`` passes without one. The twist travels
+    #: in ``params``: ``vx`` and ``vy`` in m/s (x forward, y left), ``wz`` in
+    #: rad/s (counter-clockwise from above); a missing key is 0. ``data``
+    #: stays empty, because a twist is not any one actuator's field.
+    SET_VELOCITY = 23
     CUSTOM_START = 100
 
     def __init__(self, value: int = 0):

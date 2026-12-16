@@ -142,7 +142,10 @@ class UncalibratedModule:
 
 def test_connect_opens_the_modules_no_child_process_will_open():
     modules = {mode.value: UncalibratedModule(mode) for mode in ExecutionMode}
-    host = SimpleNamespace(modules=modules, is_sim=False, sync_clock=lambda: None, connected=False)
+    host = SimpleNamespace(
+        modules=modules, is_sim=False, sync_clock=lambda: None, connected=False,
+        cfg=SimpleNamespace(connection=SimpleNamespace(resolve_url=None)),
+    )
 
     Robot.connect(host)
 

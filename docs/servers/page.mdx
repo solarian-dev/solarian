@@ -114,6 +114,29 @@ solarian run-controller --deployment lab   # on the laptop
 
 All three nodes need to agree on the same four port numbers and the same relay IP, which is why they share one deployment file rather than each carrying its own copy.
 
+### A relay that can move
+
+A hosted relay, such as one Solarian Base runs on a cluster, can move to another machine, region or cloud. Its connection then also names where to look it up:
+
+```yaml {{ title: 'conf/deployment/solarian_base.yaml' }}
+connection:
+  ip: r-3f2a9c1e.southamerica-east1.relay.solarian.dev
+  # ... the five ports and the CURVE keys ...
+  resolve_url: 'https://api.solarian.dev/api/relays/<relay id>/endpoint/'
+  resolve_token: '<token>'
+```
+
+The robot asks `resolve_url` for the relay's current address before it dials, and again whenever its [link watchdog](/docs/robots) trips. A controller asks when the robot's observations stop arriving for longer than `link_timeout_s`. Whichever side moved redials on the new address and syncs its clock again, so the robot keeps the same file through the move. `ip` and the ports in the file are the last known answer: if the lookup fails, or the relay is not up yet, that is what gets dialed, so an outage of the lookup service never takes down a working link.
+
+<Properties>
+  <Property name="resolve_url" type="str | None">
+    URL that answers the relay's current address as JSON: <code>{"{"}"ip": ..., "ports": {"{"}...{"}"}, "curve_server_key": ...{"}"}</code>, with the five port fields under their <code>ConnectionConfig</code> names.
+  </Property>
+  <Property name="resolve_token" type="str | None">
+    Bearer token for <code>resolve_url</code>. A credential, like <code>curve_secret_key</code>: keep the file out of version control.
+  </Property>
+</Properties>
+
 ## Server-side observation processors
 
 [`CalculatedField`](/docs/observations) declarations on your `Observation`/`ModuleObs` schema can specify *where* they run via `execution_place=ExecutionPlace.SERVER`, or leave it out and set an `execution_place:` key in the field's conf, so a deployment can move it without editing the schema. When the relay starts, it instantiates one processor per server field via `Observation.create_processors(ExecutionPlace.SERVER)` and runs them in the state-relay loop:

@@ -146,6 +146,8 @@ class TeleopCtrl(Controller):
         self.observation_buffers = {}
         self.keyboard = self.attach(KeyboardModule, "keyboard")
         self._skill_registry = self._collect_controller_skills()
+        self._relay = SimpleNamespace(generation=0)
+        self._action_generation = 0
 
     def attach(self, module_class, name):
         """Add a controller-side module the way ``__init__``/``initialize`` do."""
@@ -547,6 +549,40 @@ def test_any_row_for_the_run_confirms_its_start():
 
     assert ctrl._remote_starting == {}
     assert "cup_arrange" in ctrl.running_skills
+
+
+class BackgroundRemoteSkill(RemoteSkill):
+    config_name = "body_language"
+    ends_by_itself = False
+
+
+def test_a_restarted_robot_is_asked_again_for_the_skills_that_run_until_stopped():
+    """Its start was confirmed by the robot that restarted, so nothing else
+    would ever ask the new one for it."""
+    ctrl = TeleopCtrl()
+    ctrl.start_skill(BackgroundRemoteSkill(params={"arm": RIGHT_ARM}))
+    first = ctrl._tick_skills()
+    ended(ctrl, run_id(ctrl, "body_language"), SkillStatus.RUNNING)
+    assert ctrl._tick_skills() is None
+
+    ctrl._robot_restarted.set()
+    again = ctrl._tick_skills()
+
+    assert int(again.action_type) == int(ActionType.START_SKILL)
+    assert again.data == first.data
+    assert "body_language" in ctrl.running_skills
+
+
+def test_a_skill_that_ends_by_itself_ends_with_the_robot_that_ran_it():
+    ctrl = TeleopCtrl()
+    ctrl.press("c")
+    ctrl._tick_skills()
+    ended(ctrl, run_id(ctrl, "cup_arrange"), SkillStatus.RUNNING)
+
+    ctrl._robot_restarted.set()
+
+    assert ctrl._tick_skills() is None
+    assert "cup_arrange" not in ctrl.running_skills
 
 
 def test_a_stopped_skill_is_not_asked_to_start_again():
