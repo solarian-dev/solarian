@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import time
 from enum import Enum
-from typing import Dict, TYPE_CHECKING
+from typing import ClassVar, Dict, TYPE_CHECKING
 
 from solarian.core.clock_sync import synced_time
 from solarian.core.sensor_bus import SensorBus
@@ -20,6 +20,7 @@ from solarian.utils.status_board import StatusBoard
 if TYPE_CHECKING:
     import numpy as np
 
+    from solarian.core.camera_packets import CameraPacket, PacketRing
     from solarian.core.recording.video_writer import ArchiveSink
 
 logger = logging.getLogger(__name__)
@@ -47,11 +48,20 @@ class ArchivesFrames:
     servo bus where its archive goes is a mistake the reader can see.
     """
 
+    #: Whether the hardware hands this bus encoded packets (H.264, H.265) that
+    #: it publishes with :meth:`publish_packet`. The robot opens a packet ring
+    #: only for the cameras of buses that do.
+    publishes_packets: ClassVar[bool] = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         #: Where archive frames go, by component name. Empty unless the robot
         #: wired an encoder to this bus, which it only does for cameras.
         self.archive_sinks: Dict[str, "ArchiveSink"] = {}
+        #: Where each component's encoded packets go, for the robot's preview.
+        #: Empty unless :attr:`publishes_packets` and the robot passes them
+        #: through.
+        self.packet_rings: Dict[str, "PacketRing"] = {}
         #: When each component's most recent sample was taken. The module reads
         #: this instead of stamping on return, so the observation and the
         #: archive carry the same instant.
@@ -182,6 +192,44 @@ class ArchivesFrames:
             self._health_archive_s += time.monotonic() - t0
             self._health_archived += 1
         return captured_at
+
+    def publish_packet(self, name: str, packet: "CameraPacket") -> None:
+        """Hand the robot's preview the packet a frame was decoded from.
+
+        Every packet the hardware delivers is published, including those whose
+        frame the observation skips: a decoder needs them all. The one a frame
+        was decoded from carries the stamp :meth:`archive_capture` returned for
+        it, which is how the robot pairs the packet with the observation, so
+        publish it before returning that frame.
+        """
+        ring = self.packet_rings.get(name)
+        if ring is None:
+            return
+        ring.put(packet)
+        if ring.take_keyframe_request():
+            self.request_keyframe(name)
+
+    def request_keyframe(self, name: str) -> None:
+        """Ask the hardware for a keyframe on *name*'s stream soon.
+
+        A receiver that lost a packet shows nothing new until the next
+        keyframe, so a bus whose source can force one should: an IP camera
+        through its vendor API, a V4L2 encoder through its
+        ``force_key_frame`` control. Otherwise receivers wait out the camera's
+        own keyframe interval.
+        """
+
+
+def shows_capture(cfg, width: int, height: int) -> bool:
+    """Whether a camera's observation is its *width* x *height* capture unchanged.
+
+    Only then does a receiver decoding the camera's own packets see the
+    observation. The optical remap does not count: it runs where frames are
+    consumed, after the observation.
+    """
+    if cfg.rotation:
+        return False
+    return cfg.resize_width is None or (cfg.resize_width, cfg.resize_height) == (width, height)
 
 
 class CameraBus(ArchivesFrames, SensorBus):

@@ -491,6 +491,9 @@ class Observation:
     def __setitem__(self, name, value):
         self._module_obs[name] = value
 
+    def pop(self, name):
+        """Remove module *name* and return its reading, or ``None``."""
+        return self._module_obs.pop(name, None)
 
     def items(self):
         return self._module_obs.items()

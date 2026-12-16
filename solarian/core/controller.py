@@ -65,6 +65,7 @@ from solarian.core.skill import (
 from solarian.utils import profile, manual_profile, get_class, StatusBoard
 from solarian.conf import settings
 from solarian.core.data import ImageData, BoundingBoxData, MaskData, PointData
+from solarian.core.preview_codec import VideoReceiver
 from solarian.perception.processor import field_name_for_input
 from solarian.utils.shared_memory.observation_buffer import ObservationBuffer
 from solarian.utils.shared_memory.action_queue import ModuleActionQueue
@@ -195,6 +196,12 @@ class Controller(EventHost, ABC):
         self.telemetry: dict[str, str] = {}
         #: When the last state message arrived, for the robot-link age row.
         self._last_state_ns: int | None = None
+        #: Decoders for the robot's cameras that arrive as video. Receiver
+        #: thread only.
+        self._video = VideoReceiver()
+        #: Cameras whose decoder waits for a keyframe, asked of the robot on
+        #: every message until one arrives. Written by the receiver thread.
+        self._keyframes_wanted: tuple[str, ...] = ()
         #: The robot repeats each event on several messages; these are the run
         #: of the robot that numbered them and the last number posted.
         self._robot_event_stream: str | None = None
@@ -466,6 +473,10 @@ class Controller(EventHost, ABC):
 
         if "observation" in msg.data:
             raw_obs = msg.data["observation"]
+            video = msg.data.get("video")
+            if video:
+                raw_obs = self._video.decode(raw_obs, video)
+                self._keyframes_wanted = self._video.waiting_keys
             observation = Observation(raw_obs)
 
             age_ms = self._observation_age_ms(observation)
@@ -566,6 +577,8 @@ class Controller(EventHost, ABC):
         messages, not fields.
         """
         msg.data["held_modules"] = self._held_off_robot
+        if self._keyframes_wanted:
+            msg.data["keyframe"] = list(self._keyframes_wanted)
         if self._action_generation != self._relay.generation:
             self._action_generation = self._relay.generation
             self._dial_action_socket()

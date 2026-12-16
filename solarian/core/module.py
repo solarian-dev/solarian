@@ -199,6 +199,9 @@ class Module(ABC):
         #: the robot before the module starts, so the sink crosses the process
         #: boundary the same way the observation buffer does.
         self.archive_sinks: dict = {}
+        #: Rings for the encoded packets of the cameras whose buses publish
+        #: them, by sensor name. Set by the robot alongside ``archive_sinks``.
+        self.packet_rings: dict = {}
 
         # Explicit argument beats YAML, which beats the class default.
         resolved = execution_mode or getattr(cfg, "execution", None)
@@ -363,6 +366,7 @@ class Module(ABC):
         if self.is_connected:
             return
         self.module_bus.archive_sinks = self.archive_sinks
+        self.module_bus.packet_rings = self.packet_rings
         self.module_bus.capture_latency = self.cfg.receive_latency
         self.module_bus.connect(calibration or {})
         self.is_connected = True

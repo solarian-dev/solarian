@@ -24,9 +24,10 @@ class ModuleBus():
         # (port, inner_bus, joint_components, cartesian_components) -> ComponentBus
         self.port_bus_wrapper = None
         # Handed down at connect to the ports that are cameras: which
-        # components archive their frames, and the delay to subtract from a
-        # capture stamp.
+        # components archive their frames, which publish their encoded
+        # packets, and the delay to subtract from a capture stamp.
         self.archive_sinks: Dict[str, Any] = {}
+        self.packet_rings: Dict[str, Any] = {}
         self.capture_latency: float = 0.0
         #: When each component last sampled, as reported by the buses on the
         #: most recent :meth:`read`.
@@ -88,6 +89,11 @@ class ModuleBus():
                 inner_bus.archive_sinks = {
                     name: sink
                     for name, sink in self.archive_sinks.items()
+                    if name in components
+                }
+                inner_bus.packet_rings = {
+                    name: ring
+                    for name, ring in self.packet_rings.items()
                     if name in components
                 }
 

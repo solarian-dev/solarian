@@ -125,6 +125,15 @@ class ServerSkillHost:
     def runs(self, name: str) -> bool:
         return name in self._local_skills or name in self._deferred_starts
 
+    @property
+    def hosting(self) -> bool:
+        """Whether any skill here may read observations.
+
+        The relay fills the buffers only while this holds, because doing so
+        means decoding every camera frame.
+        """
+        return bool(self._local_skills or self._stopping or self._deferred_starts)
+
     def start_named_skill(self, data: dict) -> None:
         """Start the skill class at the import path a ``START_SKILL`` addressed to the server carries.
 
@@ -152,6 +161,11 @@ class ServerSkillHost:
             logger.info("Skill '%s' is still stopping; starting it once it has", name)
             self._deferred_starts[name] = data
             return
+        if not self.hosting:
+            # Nothing filled them while idle: what they hold is from the last
+            # skill's run, and a skill reading it would act on an old scene.
+            for buffer in self.observation_buffers.values():
+                buffer.clear()
         try:
             skill = skill_cls(
                 params=data.get("params", {}),

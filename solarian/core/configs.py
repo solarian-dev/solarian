@@ -533,6 +533,32 @@ class RobotConfig(BaseModel):
     #: and processors hosted off the robot. Robot-side skills read every
     #: capture from shared memory regardless.
     preview_image_hz: float = 30.0
+    #: Camera frames sent that the relay has not confirmed yet. At the limit the
+    #: robot skips frames until the relay catches up, so on a link slower than
+    #: the preview the frame rate drops rather than the frames arriving late.
+    #: Two frames take about a millisecond on a LAN; over the internet the
+    #: preview stays about one round trip behind the camera.
+    preview_images_in_flight: int = Field(default=2, ge=1)
+    #: How camera frames are compressed for the wire. ``h264`` sends each
+    #: camera as a video stream, about a seventh of the bytes of a JPEG at the
+    #: same quality, once the relay says it reads it; until then, and with a
+    #: relay too old to say, the robot sends JPEG. The relay and the controller
+    #: decode it, so both need a release that knows it.
+    preview_codec: Literal["jpeg", "h264"] = "jpeg"
+    #: Ceiling of each camera's ``h264`` stream, in kbit/s. About 1500 keeps a
+    #: 1014x760 camera sharp at 15 fps.
+    preview_bitrate_kbps: int = Field(default=1500, ge=50)
+    #: FFmpeg encoder for ``h264``: ``libx264`` in software (about 11 ms a
+    #: frame on a Pi 5), or a board's hardware encoder such as a Pi 4's
+    #: ``h264_v4l2m2m``.
+    preview_encoder: str = "libx264"
+    #: Send the H.264 or H.265 a camera already delivers (an IP camera, a UVC
+    #: camera in H.264 mode) as it is, whatever ``preview_codec`` says, when
+    #: the observation is that picture unchanged and the relay reads the
+    #: codec. Saves the robot an encode and the picture a second generation of
+    #: artifacts, at the camera's own frame rate and bitrate. Only for cameras
+    #: whose bus publishes its packets.
+    preview_passthrough: bool = True
     #: Name of this robot instance, e.g. ``left_station``. Sessions are filed
     #: under ``<RobotClass>_<robot_id>``; unset, the id is derived from the
     #: computer and the folder is ``<RobotClass>_<hostname>_<id>``. When one

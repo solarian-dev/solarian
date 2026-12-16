@@ -16,6 +16,7 @@ from solarian.core.data import BoundingBoxData, ImageData, PointData
 from solarian.core.execution import ExecutionPlace
 from solarian.core.message import Message
 from solarian.core.observation import CalculatedField
+from solarian.core.preview_codec import VideoReceiver
 from solarian.core.robot import Robot
 from solarian.core.server import RelayServer
 from solarian.core.server_skill_host import ServerSkillHost
@@ -70,7 +71,96 @@ def _relay(processors=None, host=None):
     relay.skill_host = host
     relay._logged_absent_robot = False
     relay.robot_cmd_sender = _Socket()
+    relay.client_state_sender = _RawSocket()
+    relay._images_received = relay._images_confirmed = (0, 0)
+    relay._video = VideoReceiver()
+    relay._keyframes_wanted = ()
     return relay
+
+
+class _RawSocket:
+    def __init__(self, log=None):
+        self.sent: list[bytes] = []
+        self.log = log if log is not None else []
+
+    def send(self, raw, flags=0):
+        self.sent.append(raw)
+        self.log.append("forwarded")
+
+
+class _HostingHost:
+    def __init__(self, log, hosting=True):
+        self.log = log
+        self.hosting = hosting
+        self.observations = []
+
+    def drain_status_records(self):
+        return []
+
+    def put_observation(self, observation):
+        self.log.append("buffered")
+        self.observations.append(observation)
+
+
+def _robot_msg(image_seq=None, t=1.0):
+    data = {"observation": {"arm": {"shoulder": {"value": 0.5, "timestamp": t}}}}
+    if image_seq is not None:
+        data["image_seq"] = image_seq
+    return Message(data=data).serialize()
+
+
+def test_the_relay_confirms_the_newest_camera_frame_once():
+    relay = _relay()
+    for raw in (_robot_msg(image_seq=1), _robot_msg(image_seq=2), _robot_msg()):
+        relay._relay_robot_message(raw)
+
+    relay._confirm_images()
+    relay._confirm_images()
+
+    (ack,) = relay.robot_cmd_sender.sent
+    assert ack.data["obs_ack"] == 2
+    assert ack.controller_timestamp is not None, "stamped with the relay's clock"
+
+
+def test_a_restarted_robots_repeated_number_is_confirmed_again():
+    relay = _relay()
+    relay._relay_robot_message(_robot_msg(image_seq=1))
+    relay._confirm_images()
+    relay._relay_robot_message(_robot_msg(image_seq=1))
+    relay._confirm_images()
+
+    assert [m.data["obs_ack"] for m in relay.robot_cmd_sender.sent] == [1, 1]
+
+
+def test_the_relay_forwards_the_robots_bytes_before_decoding_for_skills(monkeypatch):
+    import solarian.core.server as server
+
+    log = []
+    monkeypatch.setattr(server, "Observation", lambda data: log.append("decoded") or data)
+    host = _HostingHost(log)
+    relay = _relay(host=host)
+    relay.client_state_sender = _RawSocket(log)
+    raw = _robot_msg(image_seq=1)
+
+    relay._relay_robot_message(raw)
+
+    assert relay.client_state_sender.sent == [raw], "forwarded as it arrived"
+    assert log == ["forwarded", "decoded", "buffered"]
+    assert host.observations[0]["arm"]["shoulder"]["value"] == 0.5
+
+
+def test_an_idle_relay_does_not_decode_observations(monkeypatch):
+    import solarian.core.server as server
+
+    def _decoding(*args, **kwargs):
+        raise AssertionError("decoded with no skill to read it")
+
+    monkeypatch.setattr(server, "Observation", _decoding)
+    relay = _relay(host=_HostingHost([], hosting=False))
+
+    relay._relay_robot_message(_robot_msg(image_seq=1))
+
+    assert len(relay.client_state_sender.sent) == 1
 
 
 def _controller_msg(action_type, data):
@@ -180,6 +270,41 @@ def test_the_server_ignores_a_retried_stop_for_another_run():
 
     host.stop_named_skill({"skill": "server_wave", "run_id": 2})
     assert "server_wave" not in host._local_skills
+
+
+class _ClearedBuffer:
+    def __init__(self):
+        self.clears = 0
+
+    def clear(self):
+        self.clears += 1
+
+
+def test_the_first_server_skill_does_not_read_frames_from_the_last_run():
+    """An idle relay stops filling the buffers, so what they hold is old."""
+    host = _server_skill_host()
+    buffer = _ClearedBuffer()
+    host.observation_buffers = {"cam": buffer}
+    assert not host.hosting
+
+    host.start_named_skill({"skill": "server_wave", "path": f"{__name__}:_ServerSkill", "run_id": 1})
+    assert host.hosting and buffer.clears == 1
+
+    host.start_named_skill({"skill": "other_wave", "path": f"{__name__}:_ServerSkill", "run_id": 2})
+    assert buffer.clears == 1, "a running skill is reading them"
+
+
+def test_a_relay_confirmation_is_neither_an_action_nor_word_from_the_controller():
+    robot = Robot.__new__(Robot)
+    robot._action_latency = LatencyEma()
+    robot._last_command_ns = None
+    robot._image_seq = 5
+    robot._image_acked = None
+    robot.action_socket = _Socket([Message(data={"obs_ack": 3}), Message(data={"obs_ack": 9})])
+
+    assert robot.get_actions() == []
+    assert robot._last_command_ns is None
+    assert robot._image_acked == 5, "a confirmation past our numbering is a predecessor's"
 
 
 def test_robot_reads_every_queued_message_and_batches_in_order():

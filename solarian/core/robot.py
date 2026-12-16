@@ -25,6 +25,9 @@ from solarian.core.message import Message
 from solarian.core.relay_resolver import RelayFollower, resolve
 from solarian.core.action import Action
 from solarian.core.data import ImageData, set_image_jpeg_quality
+from solarian.core.camera_bus import ArchivesFrames
+from solarian.core.camera_packets import PacketRing, PassthroughStream
+from solarian.core.preview_codec import PreviewEncoder, starts_whole
 from .module import Module
 from .bus_server import BusServer, BusClient
 from solarian.core import Observation
@@ -57,6 +60,17 @@ _MAX_COMMAND_AGE_S = 1.0
 # Messages the state socket queues before it starts dropping, when the relay
 # falls behind. A few frames of slack; more would only deliver stale ones.
 _STATE_SNDHWM = 16
+
+# How long (s) the preview waits for the relay to confirm a frame before it
+# sends more anyway. Confirmations ride the lossless action link, so this fires
+# when the relay stopped reading or the link dropped, and keeps a trickle of
+# frames going rather than freezing the preview.
+_PREVIEW_ACK_STALL_S = 1.0
+
+# Shortest gap (s) between two keyframes forced for one camera. A receiver
+# asks on every message until its keyframe arrives a round trip later; one
+# per request would be a keyframe per message.
+_KEYFRAME_REQUEST_S = 0.5
 
 # How long (s) each event rides on every state message. The state stream drops
 # messages when a reader falls behind, which costs an observation nothing (the
@@ -331,6 +345,32 @@ class Robot(EventHost, ABC):
         self._event_stream = os.urandom(6).hex()
         #: Last time a camera image was put on the wire. Monotonic.
         self._last_preview_image_s = 0.0
+        #: Messages sent with a camera image, numbered so the relay can
+        #: confirm them (``obs_ack`` on the action link).
+        self._image_seq = 0
+        #: Highest ``image_seq`` the relay confirmed. ``None`` until it confirms
+        #: one: a relay that never does (an older release) gets images at
+        #: ``preview_image_hz`` alone.
+        self._image_acked: int | None = None
+        #: When the last confirmation arrived. Monotonic.
+        self._last_ack_s = 0.0
+        #: Codecs the relay said it reads, with its confirmations. Empty until
+        #: then, which keeps an older relay on JPEG.
+        self._relay_codecs: frozenset[str] = frozenset()
+        #: ``module.field`` -> the camera's preview stream, created on its
+        #: first frame. Used by the sender thread only.
+        self._video_encoders: dict[str, PreviewEncoder] = {}
+        self._video_seq: dict[str, int] = {}
+        #: Cameras a receiver asked a keyframe for, appended by the control
+        #: thread and drained by the sender.
+        self._keyframe_requests: deque[str] = deque(maxlen=64)
+        #: When each camera was last forced to a keyframe. Monotonic.
+        self._last_forced_keyframe: dict[str, float] = {}
+        #: Why ``preview_codec`` could not be used, once it failed; JPEG since.
+        self._video_failure: str | None = None
+        #: ``module.field`` -> the packets of a camera that delivers its own
+        #: H.264 or H.265, by :meth:`_open_packet_rings`. Sender thread only.
+        self._passthrough: dict[str, PassthroughStream] = {}
         self.action_queues = {}
         #: Modules an action arrived for with no queue here, warned about once.
         self._unrouted_action_modules: set[str] = set()
@@ -617,6 +657,24 @@ class Robot(EventHost, ABC):
                 return actions
             msg = Message.deserialize(raw)
 
+            # The relay's own message: it carries no action, says nothing
+            # about the controller's link, and is stamped with the relay's
+            # clock, so it stays out of the latency row too. Clamped because
+            # a relay that outlived this robot's predecessor confirms its
+            # numbering until a frame of ours reaches it.
+            if "obs_ack" in msg.data:
+                acked = min(int(msg.data["obs_ack"]), self._image_seq)
+                self._image_acked = max(acked, self._image_acked or 0)
+                self._last_ack_s = time.monotonic()
+                self._relay_codecs = frozenset(map(str, msg.data.get("codecs", ())))
+                if "keyframe" in msg.data:
+                    self._keyframe_requests.extend(map(str, msg.data["keyframe"]))
+                continue
+            # A controller whose decoder lost packets asks on every message
+            # until the keyframe reaches it.
+            if "keyframe" in msg.data:
+                self._keyframe_requests.extend(map(str, msg.data["keyframe"]))
+
             latency_ms = latency_ms_from_stamp_ns(msg.controller_timestamp)
             if latency_ms is not None:
                 StatusBoard.set(
@@ -659,7 +717,9 @@ class Robot(EventHost, ABC):
             return
         msg = Message()
         msg.robot_timestamp = synced_time_ns()
+        carries_image = _has_image(observation)
         t0 = time.perf_counter()
+        video = self._encode_video(observation) if carries_image else {}
         observation.compress()
         compress_ms = (time.perf_counter() - t0) * 1000.0
         StatusBoard.set(
@@ -668,6 +728,17 @@ class Robot(EventHost, ABC):
         )
         raw_obs = observation.to_dict()
         msg.data = {"observation": raw_obs}
+        if video:
+            msg.data["video"] = video
+        if carries_image:
+            self._image_seq += 1
+            msg.data["image_seq"] = self._image_seq
+            acked = self._image_acked
+            StatusBoard.set(
+                "Preview in flight",
+                "unconfirmed" if acked is None
+                else f"{self._image_seq - acked}/{self.cfg.preview_images_in_flight}",
+            )
 
         # The controller displays recording state but does not own it, so it
         # gets told rather than asked. A RECORD_START it sent is not evidence
@@ -826,6 +897,13 @@ class Robot(EventHost, ABC):
                             )
                     self._drain_traces()
                 observation = self.get_observation()
+                # After the observation: a bus publishes a frame's packet
+                # before the frame.
+                for key, stream in self._passthrough.items():
+                    stream.collect()
+                    line = stream.status(self.cfg.preview_bitrate_kbps)
+                    if line is not None:
+                        StatusBoard.set(f"{key} stream", line)
                 # Before the send, which compresses the observation in place.
                 # This is also the event the episode table is keyed on:
                 # get_observation returns exactly the modules that advanced.
@@ -911,18 +989,170 @@ class Robot(EventHost, ABC):
         return skill_count != self._skill_status_sent
 
     def _preview_observation(self, observation: Observation) -> Observation:
-        """Drop camera images when the preview already has a recent one.
+        """Drop camera images when the preview already has a recent one, or
+        while ``preview_images_in_flight`` of them await the relay.
 
         Joint fields are unchanged. An image-only wake then sends nothing,
-        and the controller keeps the frame it already decoded.
+        and the controller keeps the frame it already decoded. Waiting for
+        the relay is what keeps a slow upload from queueing frames: the
+        socket buffers in front of it hold megabytes, which is seconds at
+        home-upload speeds, and joint readings would wait behind them.
         """
         if observation.is_empty() or not _has_image(observation):
             return observation
         now = time.monotonic()
-        if now - self._last_preview_image_s >= 1.0 / self.cfg.preview_image_hz:
-            self._last_preview_image_s = now
-            return observation
-        return _without_images(observation)
+        if now - self._last_preview_image_s < 1.0 / self.cfg.preview_image_hz or self._relay_behind(now):
+            return _without_images(observation)
+        self._last_preview_image_s = now
+        return observation
+
+    def _relay_behind(self, now: float) -> bool:
+        acked = self._image_acked
+        if acked is None or self._image_seq - acked < self.cfg.preview_images_in_flight:
+            return False
+        if now - self._last_ack_s < _PREVIEW_ACK_STALL_S:
+            return True
+        StatusBoard.set("Preview in flight", f"no confirmation for {now - self._last_ack_s:.1f} s")
+        self._image_acked = self._image_seq
+        self._last_ack_s = now
+        # Some of what was in flight may be lost, and a stream cannot be
+        # decoded past a lost packet.
+        for encoder in self._video_encoders.values():
+            encoder.request_keyframe()
+        for stream in self._passthrough.values():
+            stream.drop()
+        return False
+
+    def _encode_video(self, observation: Observation) -> dict:
+        """Replace each camera image with packets of that camera's stream.
+
+        In place, like ``compress``. A camera that delivers its own H.264 or
+        H.265 sends those packets (``preview_passthrough``); any other is
+        encoded with ``preview_codec: h264``. Either only in a codec the relay
+        said it reads; an image left an array goes as JPEG. A passed-through
+        camera whose packet for this frame is not to hand leaves the
+        observation, so receivers keep the frame they have. Returns the
+        per-camera headers for ``msg.data["video"]``.
+        """
+        now = time.monotonic()
+        while self._keyframe_requests:
+            key = self._keyframe_requests.popleft()
+            if now - self._last_forced_keyframe.get(key, 0.0) < _KEYFRAME_REQUEST_S:
+                continue
+            stream = self._passthrough.get(key)
+            encoder = self._video_encoders.get(key)
+            if stream is not None and stream.active:
+                stream.ring.request_keyframe()
+            elif encoder is not None:
+                encoder.request_keyframe()
+            else:
+                continue
+            self._last_forced_keyframe[key] = now
+        video = {}
+        modes = {}
+        unsent = set()
+        for module_name, module_obs in observation.items():
+            for field_name, field in module_obs.items():
+                if not _is_image(field.value):
+                    continue
+                key = f"{module_name}.{field_name}"
+                stream = self._passthrough.get(key)
+                if stream is not None:
+                    passing = stream.matches and stream.codec in self._relay_codecs
+                    if stream.active and not passing and key in self._video_encoders:
+                        # Its stream until now was the camera's, so receivers
+                        # start again at a keyframe of this one.
+                        self._video_encoders[key].request_keyframe()
+                    stream.set_active(passing)
+                    if passing:
+                        modes[key] = f"{stream.codec} from the camera"
+                        header = self._pass_through(stream, field)
+                        if header is None:
+                            unsent.add(module_name)
+                        else:
+                            video[key] = header
+                        continue
+                header = self._encode_frame(key, field)
+                if header is not None:
+                    modes[key] = header["codec"]
+                    video[key] = header
+        for module_name in unsent:
+            observation.pop(module_name)
+        if self._video_failure is not None:
+            jpeg = f"jpeg ({self._video_failure})"
+        elif self.cfg.preview_codec != "jpeg" and self.cfg.preview_codec not in self._relay_codecs:
+            jpeg = f"jpeg (the relay does not read {self.cfg.preview_codec})"
+        else:
+            jpeg = "jpeg"
+        StatusBoard.set("Preview codec", ", ".join(sorted({*modes.values()})) or jpeg)
+        return video
+
+    def _pass_through(self, stream: PassthroughStream, field) -> dict | None:
+        """Put the camera's own packets up to this frame in *field*; ``None``
+        if the packet of this frame is not pending."""
+        batch = stream.take(field.timestamp)
+        if batch is None:
+            return None
+        packets = [packet for _, packet in batch]
+        first = packets[0]
+        height, width = field.value.shape[:2]
+        field.payload = b"".join(packet.data for packet in packets)
+        field.is_compressed = True
+        field.compression_codec = first.codec
+        header = {
+            "codec": first.codec,
+            "seq": batch[0][0],
+            "key": first.key,
+            "shape": [height, width],
+            "sizes": [len(packet.data) for packet in packets],
+            "keys": [packet.key for packet in packets],
+            "bgr": stream.bgr,
+        }
+        key_packet = next((packet for packet in packets if packet.key), None)
+        if key_packet is not None:
+            header["refresh"] = 0 if starts_whole(key_packet.data, key_packet.codec) else stream.refresh
+            if key_packet.extradata:
+                header["extradata"] = key_packet.extradata
+        return header
+
+    def _encode_frame(self, key: str, field) -> dict | None:
+        """Encode *field*'s image into its camera's ``preview_codec`` stream;
+        ``None`` leaves it for JPEG."""
+        if self.cfg.preview_codec == "jpeg" or self._video_failure is not None:
+            return None
+        if self.cfg.preview_codec not in self._relay_codecs:
+            return None
+        image = field.value
+        height, width = image.shape[:2]
+        encoder = self._video_encoders.get(key)
+        try:
+            if encoder is None or (encoder.width, encoder.height) != (width, height):
+                encoder = self._video_encoders[key] = PreviewEncoder(
+                    width,
+                    height,
+                    fps=self.cfg.preview_image_hz,
+                    bitrate_kbps=self.cfg.preview_bitrate_kbps,
+                    encoder=self.cfg.preview_encoder,
+                )
+            frame = encoder.encode(image, field.timestamp)
+        except Exception as exc:  # noqa: BLE001 - any encoder failure falls back to JPEG
+            self._video_failure = f"{type(exc).__name__}: {exc}"
+            logger.error(
+                "Cannot encode camera previews with %s (%s); sending JPEG",
+                self.cfg.preview_encoder,
+                self._video_failure,
+            )
+            return None
+        if frame is None:
+            return None
+        seq = self._video_seq[key] = self._video_seq.get(key, 0) + 1
+        field.payload = frame.data
+        field.is_compressed = True
+        field.compression_codec = encoder.codec
+        header = {"codec": encoder.codec, "seq": seq, "key": frame.key, "shape": [height, width]}
+        if frame.key:
+            header["refresh"] = frame.refresh
+        return header
 
     def control_loop(self):
         logger.info("Control loop started")
@@ -1305,6 +1535,15 @@ class Robot(EventHost, ABC):
         """(Re)open the state socket to the relay ``cfg.connection`` names now."""
         if self.state_socket is not None:
             self.state_socket.close(linger=0)
+        # Frames queued for the old address are gone with the socket, and the
+        # relay at the new one may be a release that never confirms and reads
+        # only JPEG.
+        self._image_acked = None
+        self._relay_codecs = frozenset()
+        for encoder in self._video_encoders.values():
+            encoder.request_keyframe()
+        for stream in self._passthrough.values():
+            stream.drop()
         self.state_socket = self.context.socket(zmq.PUB)
         # Not CONFLATE: each message carries only the modules that advanced,
         # so conflating would let a joint-only message replace one carrying
@@ -1315,6 +1554,25 @@ class Robot(EventHost, ABC):
         self.state_socket.connect(
             f"tcp://{self.cfg.connection.ip}:{self.cfg.connection.state_receiver_port}"
         )
+
+    def _open_packet_rings(self) -> None:
+        """Give each camera whose bus publishes its encoded packets a ring to
+        the preview. Before the modules fork, for the reason
+        :meth:`_open_recorder` gives."""
+        if not self.cfg.preview_passthrough:
+            return
+        from solarian.core.recording import build_schema
+
+        for camera in build_schema().cameras:
+            module = self.modules.get(camera.module)
+            if module is None:
+                continue
+            sensor = module.sensors[camera.sensor]
+            if not (issubclass(sensor.bus_class, ArchivesFrames) and sensor.bus_class.publishes_packets):
+                continue
+            ring = PacketRing(self.shm_manager)
+            module.packet_rings[camera.sensor] = ring
+            self._passthrough[camera.name] = PassthroughStream(ring, bgr=sensor.cfg.color_mode == "bgr")
 
     # ========= recording ============
     def _open_recorder(self) -> None:
@@ -1676,6 +1934,7 @@ class Robot(EventHost, ABC):
             )
             logger.info("Robot instance %s", self.identity.dir_name)
             self._open_recorder()
+            self._open_packet_rings()
 
             # Launched together and only then awaited: each worker spends
             # seconds importing and opening its device before its first tick,

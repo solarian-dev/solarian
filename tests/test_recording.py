@@ -22,7 +22,7 @@ import solarian.core.recording.structure
 
 from solarian.core.action import Action, ActionType, ActuatorField, ModuleAction
 from solarian.core.arm_module import ArmModule
-from solarian.core.clock_sync import synced_time
+from solarian.core.clock_sync import LatencyEma, synced_time
 from solarian.core.conf_paths import project_path
 from solarian.core.configs import ActuatorConfig, ControllerRecordingConfig, RecordingConfig
 from solarian.core.controller import Controller
@@ -32,6 +32,7 @@ from solarian.core.event import Event, EventType
 from solarian.core.execution import ExecutionMode
 from solarian.core.gripper_module import GripperModule
 from solarian.core.ik import CartesianIKActuator, MinkIK
+from solarian.core.message import Message
 from solarian.core.observation import ModuleObs, Observation, SensorField
 from solarian.core.actuator_bus import ActuatorBus
 from solarian.core.camera_bus import ArchivesFrames, CameraBus
@@ -1820,7 +1821,15 @@ class _DeltaRobot(Robot):
         self._event_seq = 0
         self._event_stream = "run"
         self._last_preview_image_s = 0.0
-        self.cfg = SimpleNamespace(preview_image_hz=30.0)
+        self._image_seq = 0
+        self._image_acked = None
+        self._last_ack_s = 0.0
+        self._video_encoders = {}
+        self._video_failure = None
+        self._relay_codecs = frozenset()
+        self._keyframe_requests = deque()
+        self._passthrough = {}
+        self.cfg = SimpleNamespace(preview_image_hz=30.0, preview_images_in_flight=2, preview_codec="jpeg")
 
     def control_loop(self):
         pass
@@ -1888,6 +1897,68 @@ def test_preview_images_are_not_sent_faster_than_preview_image_hz(schema_classes
     delta_robot._last_preview_image_s -= 1.0 / 30.0
     third = delta_robot._preview_observation(obs)
     assert third["cam"] is not None, "one period later the next frame goes out"
+
+
+def _previews_sent(robot, obs, n):
+    """How many of ``n`` preview periods in a row put the image on the wire."""
+    sent = 0
+    for _ in range(n):
+        robot._last_preview_image_s -= 1.0
+        if robot._preview_observation(obs)["cam"] is not None:
+            robot._image_seq += 1
+            sent += 1
+    return sent
+
+
+def test_preview_images_are_not_held_before_the_relay_confirms_one(schema_classes, delta_robot):
+    """An older relay never confirms; its robot sends at preview_image_hz as before."""
+    obs = _observation(schema_classes[0], t=0.0, shoulder=1.0, with_image=True)
+
+    assert _previews_sent(delta_robot, obs, 10) == 10
+
+
+def test_preview_images_wait_for_the_relay_at_the_in_flight_limit(schema_classes, delta_robot):
+    obs = _observation(schema_classes[0], t=0.0, shoulder=1.0, with_image=True)
+    delta_robot._image_acked = 0
+    delta_robot._last_ack_s = time.monotonic()
+
+    assert _previews_sent(delta_robot, obs, 5) == 2
+    held = delta_robot._preview_observation(obs)
+    assert held["cam"] is None and held["arm"] is not None, "joints still go out"
+
+    delta_robot._image_acked = 1
+    assert _previews_sent(delta_robot, obs, 5) == 1
+
+
+def test_preview_images_resume_when_confirmations_stop(schema_classes, delta_robot):
+    """A relay that stopped reading gets a trickle, not a frozen preview."""
+    obs = _observation(schema_classes[0], t=0.0, shoulder=1.0, with_image=True)
+    delta_robot._image_seq = delta_robot._image_acked = 0
+    delta_robot._last_ack_s = time.monotonic()
+    assert _previews_sent(delta_robot, obs, 5) == 2
+
+    delta_robot._last_ack_s -= 1.5
+    assert _previews_sent(delta_robot, obs, 5) == 2, "one more in-flight window, then wait again"
+
+
+class _SentSocket:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, raw, flags=0):
+        self.sent.append(Message.deserialize(raw))
+
+
+def test_only_messages_carrying_an_image_are_numbered(schema_classes, delta_robot):
+    delta_robot.state_socket = _SentSocket()
+    delta_robot.disabled_modules = set()
+    delta_robot._obs_compress_latency = LatencyEma()
+
+    delta_robot.send_observation(_observation(schema_classes[0], t=0.0, shoulder=1.0, with_image=False))
+    delta_robot.send_observation(_observation(schema_classes[0], t=0.1, shoulder=1.0, with_image=True))
+    delta_robot.send_observation(_observation(schema_classes[0], t=0.2, shoulder=1.0, with_image=True))
+
+    assert [m.data.get("image_seq") for m in delta_robot.state_socket.sent] == [None, 1, 2]
 
 
 def test_a_module_that_advanced_is_still_sent(schema_classes, delta_robot):
