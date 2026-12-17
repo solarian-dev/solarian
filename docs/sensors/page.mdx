@@ -15,6 +15,50 @@ various physical quantities such as position, velocity, acceleration, or
 electrical signals. It can also be a camera, lidar, or any other sensor that 
 measures physical quantities.
 
+## Cameras FFmpeg opens {{ id: 'cameras-ffmpeg-opens' }}
+
+`AVCameraModule` reads any camera FFmpeg can open: an RTSP IP camera, a V4L2 device such as a UVC camera, or a video file. It ships with Solarian, in [`solarian/core/av_camera.py`](https://github.com/solarian-dev/solarian/blob/main/solarian/core/av_camera.py).
+
+Cameras like these usually deliver H.264 or H.265 already. The module decodes each packet for the observation and the recording, and also hands the packet itself to the robot. When the observation is the camera's picture unchanged, the robot sends those packets to the relay as they arrived (`preview_passthrough` on the [robot](/docs/robots#configuration)), so the robot encodes nothing for that camera and the picture isn't compressed a second time.
+
+```python {{ title: 'my_robot/robot.py' }}
+from solarian.core import Robot
+from solarian.core.av_camera import AVCameraModule
+
+
+class MyRobot(Robot):
+    # ... the arm and the gripper ...
+    scene_camera = AVCameraModule()
+```
+
+```yaml {{ title: 'conf/modules/scene_camera.yaml' }}
+frequency: 100
+sensors:
+  camera:
+    port: rtsp://user:pass@10.0.0.20/stream1
+    width: 1280
+    height: 720
+    fps: 15
+    resize_width: null
+    resize_height: null
+```
+
+`port` is anything `ffmpeg -i` accepts: `rtsp://…`, `/dev/video2`, `clips/table.mp4`. `width`, `height` and `fps` are what the camera sends. Keep `resize_width` and `resize_height` at `null` (or at the camera's own size), and leave out `rotation`, to keep the passthrough: a camera whose observation is resized or rotated is encoded from its frames like any other. Measure its `receive_latency` with [`calibrate-camera-latency`](/docs/latency#the-cameras-receive-latency).
+
+<Properties>
+  <Property name="input_format" type="str | None">
+    The FFmpeg input format, for a source it cannot tell from <code>port</code>. A <code>/dev/video*</code> port defaults to <code>v4l2</code>.
+  </Property>
+  <Property name="input_options" type="dict[str, str]">
+    FFmpeg input options. An RTSP source gets <code>rtsp_transport: tcp</code> by default, because a lost UDP packet smears the picture until the next keyframe. A V4L2 device gets <code>video_size</code>, <code>framerate</code> and <code>input_format: h264</code> from <code>width</code>, <code>height</code> and <code>fps</code>. A V4L2 camera that only sends MJPG needs <code>input_format: mjpeg</code>; it is decoded but has nothing to pass through.
+  </Property>
+  <Property name="realtime" type="bool">
+    For a file: play it at its own frame rate, starting over at its end. Off hands the module each frame in turn as fast as it reads them, for tests and offline replays. A live source is live either way. Default on.
+  </Property>
+</Properties>
+
+A live source that goes quiet for two seconds is reopened, with a growing delay between tries. On a V4L2 device that can force a keyframe, the module asks for one when the relay loses its place in the stream; an IP camera without that control makes the relay wait for the camera's next keyframe. A plugin's camera bus can publish packets the same way; see [Buses](/docs/modules#cameras-that-deliver-video).
+
 ## See Also
 - [Actuator](/actuators): Actuator is a base class for hardware output components 
 in robotic systems. It defines a standardized interface for sending control signals 

@@ -51,11 +51,12 @@ The CLI reads `ROBOT_CLASS`, imports it, and feeds it the parsed `RobotConfig` f
 
 Each robot loads `conf/robot.yaml` (the default config name for `solarian run-robot`):
 
-```yaml
+```yaml {{ title: 'conf/robot.yaml' }}
 connection: ${deployment.connection}
 
 img_compression_quality: 70
 fps: 30
+# preview_codec: h264   # camera frames as video; see /docs/latency
 ```
 
 The fields map to [`RobotConfig`](https://github.com/solarian-dev/solarian/blob/main/solarian/core/configs.py):
@@ -66,6 +67,24 @@ The fields map to [`RobotConfig`](https://github.com/solarian-dev/solarian/blob/
   </Property>
   <Property name="img_compression_quality" type="int">
     JPEG quality (0–100) for any <code>ImageData</code> field that gets compressed before publishing.
+  </Property>
+  <Property name="preview_image_hz" type="float">
+    How often camera frames are sent to the relay, for the controller's preview and for skills and processors that run off the robot. Default 30. A skill running on the robot reads every capture from shared memory regardless.
+  </Property>
+  <Property name="preview_images_in_flight" type="int">
+    How many sent camera frames the relay may have left unconfirmed. At the limit the robot skips frames until the relay catches up, so on a link slower than the preview the frame rate drops instead of every frame arriving late. Default 2. See <a href="/docs/latency#camera-frames-over-the-internet">Camera frames over the internet</a>.
+  </Property>
+  <Property name="preview_codec" type="'jpeg' | 'h264'">
+    How camera frames are compressed for the wire. <code>h264</code> sends each camera as a video stream, about a seventh of the bytes of a JPEG at the same quality. The robot sends JPEG until the relay says it reads H.264, so a relay too old to say keeps getting JPEG. The relay and the controller decode the stream, so both need a release that supports it. Default <code>jpeg</code>.
+  </Property>
+  <Property name="preview_bitrate_kbps" type="int">
+    Ceiling of each camera's <code>h264</code> stream, in kbit/s. Default 1500, which keeps a 1014×760 camera sharp at 15 fps.
+  </Property>
+  <Property name="preview_encoder" type="str">
+    FFmpeg encoder for <code>h264</code>: <code>libx264</code> in software (about 11 ms a frame on a Raspberry Pi 5), or a board's hardware encoder such as a Pi 4's <code>h264_v4l2m2m</code>. Default <code>libx264</code>.
+  </Property>
+  <Property name="preview_passthrough" type="bool">
+    Send the H.264 or H.265 a camera already delivers as it is, whatever <code>preview_codec</code> says. It applies when the observation is that picture unchanged (no rotation, no resize) and the relay reads the codec. The robot saves an encode and the picture avoids a second round of compression artifacts, at the camera's own frame rate and bitrate. It works only for cameras whose bus publishes its packets, such as the <a href="/docs/sensors#cameras-ffmpeg-opens">AV camera</a>. Default on.
   </Property>
   <Property name="connection" type="ConnectionConfig">
     ZMQ ports and IPs — read from <code>conf/deployment/&lt;name&gt;.yaml</code>. See <a href="/docs/servers">Server</a>.

@@ -419,6 +419,43 @@ ComponentBus (abstract)
 
 Whatever a bus reads is the [recording](/docs/recording)'s only source, so anything camera-shaped — where the frame is sent, when it was captured, which channel order it carries — lives on `CameraBus` and nowhere above it. A servo bus should have no opinion on any of it.
 
+### Cameras that deliver video {{ id: 'cameras-that-deliver-video' }}
+
+A camera that hands its bus H.264 or H.265 packets, such as an IP camera, a UVC camera in H.264 mode, or a board's hardware encoder, can have the robot send those packets to the relay unchanged instead of encoding its frames again. The bus decodes each packet into the frame `read` returns, as it would anyway, and also publishes the packet:
+
+```python
+from solarian.core.camera_bus import CameraBus, shows_capture
+from solarian.core.camera_packets import CameraPacket
+
+
+class MyCameraBus(CameraBus):
+    publishes_packets = True
+
+    def read(self, data_type, names, normalize=True):
+        # ... decode the next packet into `image`, captured at `captured_at` ...
+        self.publish_packet(name, CameraPacket(
+            codec="h264",  # or "hevc"
+            data=packet,  # Annex B: start codes, not length prefixes
+            key=is_keyframe,
+            captured_at=captured_at,  # the stamp archive_capture returned for this frame
+            width=width,
+            height=height,
+            matches_observation=shows_capture(self.components[name].cfg, width, height),
+            extradata=parameter_sets if is_keyframe else b"",
+        ))
+        # ... return the frame ...
+
+    def request_keyframe(self, name):
+        # ... ask the camera for a keyframe soon, if it can ...
+```
+
+- **`publishes_packets = True`** makes the robot open a shared-memory packet ring for each of the bus's cameras. Without it, `publish_packet` does nothing.
+- **Publish every packet**, including those whose frame the observation skips, because a decoder needs them all. Publish a frame's packet before returning the frame. The packet of the frame the observation carries is the one stamped with that frame's `captured_at`, which is how the robot pairs the two.
+- **`matches_observation`** says whether a receiver decoding the packets sees the observation. `shows_capture` answers it from the camera's config: no rotation, and no resize or a resize to the capture's own size. When it is false the robot encodes the camera's frames instead.
+- **`request_keyframe(name)`** is called when the relay loses its place in the stream and has to restart at a keyframe. Force one if the hardware can, for example through a V4L2 encoder's `force_key_frame` control or an IP camera's API. The default does nothing, and receivers wait for the camera's next keyframe.
+
+[`AVCameraBus`](/docs/sensors#cameras-ffmpeg-opens) is the reference: it converts MP4- and Matroska-style length-prefixed packets to Annex B with `camera_packets.AnnexB`.
+
 ### The bus contract {{ id: 'the-bus-contract' }}
 
 <Properties>

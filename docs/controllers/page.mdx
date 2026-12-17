@@ -79,6 +79,24 @@ Mapped to [`ControllerConfig`](https://github.com/solarian-dev/solarian/blob/mai
   <Property name="ui" type="str">
     Front end that drives the controller. <code>gui</code> (default) opens a window, falling back to <code>opencv</code> without a display; <code>console</code> runs from the terminal, for a headless machine; <code>external</code> serves a WebSocket; <code>null</code> runs with no UI.
   </Property>
+  <Property name="ui_bind" type="str">
+    <code>host:port</code> the <code>external</code> UI serves its WebSocket on. Default <code>127.0.0.1:8700</code>: the intended client is a bridge on the same machine, such as Solarian Base's gateway, not the internet.
+  </Property>
+  <Property name="ui_token" type="str | None">
+    Shared secret an <code>external</code> UI client must present. Unset, any connection that can reach <code>ui_bind</code> is accepted.
+  </Property>
+  <Property name="ui_image_fps" type="int">
+    How many frames a second carry camera pictures, per client of the <code>external</code> UI. Default 15. The dashboard is sent at the full rate either way.
+  </Property>
+  <Property name="ui_video" type="'h264' | 'jpeg'">
+    How the <code>external</code> UI sends camera pictures to a client that decodes video. With <code>h264</code> (default), each camera goes out as a stream of its own for that client, at the camera's full resolution. With <code>jpeg</code>, it never sends video. A client that does not decode video gets JPEG either way, the robot's own JPEG when the frame arrived as one.
+  </Property>
+  <Property name="ui_video_bitrate_kbps" type="int">
+    Ceiling of each client's <code>h264</code> stream of each camera, in kbit/s. Default 1500. Encoding costs the controller 6 to 9 ms a frame per client per camera.
+  </Property>
+  <Property name="ui_frames_in_flight" type="int">
+    How many unconfirmed frames a client that confirms them may have. At the limit it is sent nothing until it catches up, so on a slow connection the frame rate drops rather than frames arriving late. Default 3, which allows about 15 fps over a 200 ms round trip. See <a href="/docs/latency#the-browser-on-a-hosted-controller">The browser on a hosted controller</a>.
+  </Property>
   <Property name="connection" type="ConnectionConfig">
     ZMQ ports and IPs, read from <code>conf/deployment/&lt;name&gt;.yaml</code>. See <a href="/docs/servers">Server</a>.
   </Property>

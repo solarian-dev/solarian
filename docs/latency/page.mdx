@@ -1,7 +1,7 @@
 export const metadata = {
   title: 'Latency & Synchronization',
   description:
-    'How UMI-style skills compensate for sensing and actuation delay: the five latency parameters, which direction each one corrects, why the camera is the master clock, and how to measure every value on your own hardware with calibrate-arm, calibrate-gripper and calibrate-camera-latency.',
+    'How UMI-style skills compensate for sensing and actuation delay: the five latency parameters, which direction each one corrects, why the camera is the master clock, and how to measure every value on your own hardware with calibrate-arm, calibrate-gripper and calibrate-camera-latency. Also how to keep camera frames from queueing on a slow internet link.',
 }
 
 # Latency & Synchronization
@@ -368,6 +368,42 @@ Module 'right_arm': clamping late SCHEDULE_L (183.4 ms late)
 ```
 
 Any occurrence of that line during a policy run means waypoints are arriving after their deadline, and the trajectory the robot executes is not the one the policy planned.
+
+## Camera frames over the internet
+
+The latencies above are fixed delays that a skill compensates for. A slow link adds one that isn't fixed. When the robot's upload can't carry what the robot sends, camera frames queue in its socket buffer, and everything in the same message waits behind them, joint readings included. The controller's **Obs age (ms)** status row then reads in seconds rather than milliseconds.
+
+On a home connection the arithmetic is unforgiving. A 1014×760 camera frame is about 110 KB as a JPEG at quality 90, so 30 frames a second is about 27 Mbit/s. A home upload carries 2.5 to 7.5 Mbit/s. A socket buffer holds megabytes, which is seconds at that speed, and a robot in Uruguay sending to a relay in São Paulo measured an observation age of one to two seconds.
+
+Three things in [`conf/robot.yaml`](/docs/robots#configuration) bound it.
+
+**Frames the relay has not confirmed.** The relay confirms each camera frame it receives, and the robot sends no more than `preview_images_in_flight` unconfirmed ones (2 by default). At the limit the robot leaves the pictures out of the observation until the relay catches up, and the joint readings go out without them. On a link slower than the preview the frame rate drops instead of every frame arriving late, and the observation stays about one round trip behind the camera. A relay too old to confirm frames gets no limit; the robot's **Preview in flight** status row then reads `unconfirmed`.
+
+**Video instead of JPEG.** `preview_codec: h264` sends each camera as an H.264 stream, capped at `preview_bitrate_kbps` (1500 by default): about a seventh of the bytes of JPEG at the same quality. The robot switches only once the relay says it reads H.264, and the relay and the controller both decode the stream, so update them first. The **Preview codec** row shows what is actually sent, and why it is still JPEG if it is.
+
+```yaml {{ title: 'conf/robot.yaml' }}
+preview_codec: h264
+preview_bitrate_kbps: 1500
+preview_image_hz: 15
+```
+
+In software on a Raspberry Pi 5, `libx264` takes about 11 ms a frame against 5 ms for the JPEG it replaces. That is about 16% of a core per camera at 15 fps.
+
+**The camera's own video.** A camera that already delivers H.264 or H.265, such as an IP camera or a UVC camera in H.264 mode, is sent as it arrives when `preview_passthrough` is on (the default). This applies when its observation is that picture unchanged and the relay reads the codec. The robot then encodes nothing for it. Its stream row (`<module>.<field> stream`) shows the camera's bitrate. When the preview falls more than half a second behind, the robot drops that camera's packets until its next keyframe, because a stream can only restart at a keyframe. See [Cameras FFmpeg opens](/docs/sensors#cameras-ffmpeg-opens).
+
+### Checking the robot's upload
+
+The kernel's send queue tells you whether frames are queueing. On the robot, while it runs:
+
+```bash
+ss -tin dst <relay-host>
+```
+
+Send-Q is the number of bytes written to the relay that haven't been acknowledged yet. With the confirmation limit it stays within about `preview_images_in_flight` frames: a couple of hundred kilobytes of JPEG, or tens of kilobytes of H.264. A Send-Q that keeps growing past that means frames are queueing anyway. That happens with a relay that doesn't confirm frames, or with a camera passed through at a bitrate above the link's: lower `preview_image_hz` or the camera's own bitrate, or switch to `h264`.
+
+### The browser on a hosted controller
+
+A controller that [Solarian Base](/docs/solarian-base/robots#open-a-controller-session) runs beside the relay has its own narrow link: the operator's connection. The controller encodes each browser an H.264 stream of its own per camera, at `ui_video_bitrate_kbps`. The browser confirms each snapshot, and is sent no more than `ui_frames_in_flight` unconfirmed ones, so a slow connection lowers its frame rate rather than delaying its pictures. A browser without WebCodecs gets JPEG. The page's **camera age** shows how long ago the oldest picture on screen was captured, measured all the way from the camera to the screen. See the [controller's UI settings](/docs/controllers#configuration).
 
 ## See also
 
