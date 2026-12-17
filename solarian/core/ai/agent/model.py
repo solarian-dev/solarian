@@ -212,6 +212,8 @@ class AnthropicClient(ModelClient):
         if self.cfg.thinking_budget:
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": int(self.cfg.thinking_budget)}
             kwargs["max_tokens"] = max(self.cfg.max_tokens, int(self.cfg.thinking_budget) + 1024)
+        if self.cfg.service_tier:
+            kwargs["service_tier"] = self.cfg.service_tier
         response = self._client.messages.create(**kwargs)
 
         text, calls = [], []
@@ -320,6 +322,8 @@ class OpenAIChatClient(ModelClient):
             ]
         if self.cfg.reasoning_effort:
             kwargs["reasoning_effort"] = self.cfg.reasoning_effort
+        if self.cfg.service_tier:
+            kwargs["service_tier"] = self.cfg.service_tier
         response = self._client.chat.completions.create(**kwargs)
         choice = response.choices[0]
         calls = []
@@ -440,6 +444,8 @@ class OpenAIResponsesClient(ModelClient):
             kwargs["tools"].append({"type": "web_search"})
         if self.cfg.reasoning_effort:
             kwargs["reasoning"] = {"effort": self.cfg.reasoning_effort}
+        if self.cfg.service_tier:
+            kwargs["service_tier"] = self.cfg.service_tier
         response = self._client.responses.create(**kwargs)
 
         text, calls = [], []

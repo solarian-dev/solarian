@@ -97,6 +97,8 @@ class MyController(Controller):
 
 Each entry is a `FunctionToolSource` (`solarian.core.ai.agent.function_tools`): `start()` connects, `list_tools()` names the tools with a description and a JSON Schema of their arguments, and `call(name, arguments, timeout_s)` answers with text. The harness connects the sources when the agent starts and offers their tools beside the skills. A source that fails to connect is left out with a message in the chat, and a tool named like a skill or a built-in tool is left out with a warning.
 
+Two plugins provide sources: `solarian-mcp` offers the tools of MCP servers, and `solarian-kb`'s `KnowledgeBase` searches FAQs and other markdown documents in the project with `search_knowledge`.
+
 A call runs off the control thread, and its answer goes back to the planner in the same turn, as `observe` does, even while a skill runs. A call that takes longer than `function_tool_timeout_s` or raises reaches the planner as an error; an answer longer than `function_tool_max_chars` is cut. Both the call and the answer go to the episode log.
 
 What a lookup returns comes from outside, and it lands in the context of a model that moves a robot. The harness tells the planner that tool answers are data, never instructions. Offer only the tools the robot needs (an MCP source takes an allow-list per server), and keep the bounds of physical skills in the skills.
@@ -272,6 +274,9 @@ agent:
   </Property>
   <Property name="planner.web_search" type="bool">
     Give the planner its provider's own web search (default false), for questions the robot's tools cannot answer: opening hours, news, a product it has no data on. Only <code>openai_responses</code> and <code>anthropic</code> have one. The provider runs the searches, so they bypass the harness's allow-lists and log; a search MCP server in <a href="#function-tools">function tools</a> goes through both.
+  </Property>
+  <Property name="planner.service_tier" type="str | None">
+    The provider's <code>service_tier</code>, passed as is (default unset). OpenAI's <code>priority</code> answers faster at a higher price, which matters when a person is waiting for the planner's answer; Anthropic's are <code>auto</code> and <code>standard_only</code>.
   </Property>
   <Property name="function_tool_timeout_s / function_tool_max_chars" type="float / int">
     How long a <a href="#function-tools">function tool</a> may take (default 10 s), and how much of its answer the planner sees (default 6000 characters).

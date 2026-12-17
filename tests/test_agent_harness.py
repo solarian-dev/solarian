@@ -1266,6 +1266,17 @@ def test_web_search_adds_the_providers_own_search_tool():
     assert [t["type"] for t in sent["tools"]] == ["function"]
 
 
+def test_service_tier_is_sent_only_when_set():
+    responses_reply = SimpleNamespace(output=[], usage=None, incomplete_details=None, status="completed")
+    client, sent = _capturing(OpenAIResponsesClient, responses_reply, service_tier="priority")
+    client.complete("system", [UserTurn(content=["hola"])], [_SEARCH_TOOL])
+    assert sent["service_tier"] == "priority"
+
+    client, sent = _capturing(OpenAIResponsesClient, responses_reply)
+    client.complete("system", [UserTurn(content=["hola"])], [_SEARCH_TOOL])
+    assert "service_tier" not in sent
+
+
 def test_web_search_on_chat_completions_is_refused():
     with pytest.raises(ValueError, match="openai_responses or anthropic"):
         OpenAIChatClient(ModelEndpointConfig(model="m", web_search=True))

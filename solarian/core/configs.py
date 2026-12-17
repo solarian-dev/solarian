@@ -613,6 +613,10 @@ class ModelEndpointConfig(BaseModel):
     thinking_budget: int | None = None
     #: OpenAI ``reasoning_effort`` for reasoning models; ``None`` leaves the default.
     reasoning_effort: str | None = None
+    #: The provider's ``service_tier``, passed as is: OpenAI's ``priority``
+    #: answers faster at a higher price, Anthropic's are ``auto`` and
+    #: ``standard_only``. ``None`` leaves the default.
+    service_tier: str | None = None
     #: Seconds a single API call may take before it fails.
     timeout_s: float = 120.0
     #: Give the planner the provider's own web search (``openai_responses``
