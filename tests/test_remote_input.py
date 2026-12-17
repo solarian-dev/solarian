@@ -90,6 +90,11 @@ def test_calibration_belongs_to_the_sampler():
     assert cfg.calibration_file is None, "a controller with no bus cannot calibrate"
 
 
+def test_a_device_this_host_lacks_still_stands_in_when_named():
+    cfg = RemoteInputConfig(frequency=60.0, enabled=False)
+    assert cfg.enabled, "enabled: false says the device is not plugged in here, which is why it is remote"
+
+
 class InputCtrl(Controller):
     """Just the module map and command routing (no zmq, no shared memory)."""
 

@@ -355,6 +355,18 @@ class RemoteInputConfig(ModuleConfig):
     #: link must stop the follower where it is, not latch the last pose.
     stale_after_s: float = 0.25
 
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _requested_by_name(cls, _value):
+        """Ignore an ``enabled: false`` from the local module's yaml.
+
+        Naming the module in ``remote_input_modules`` is what asks for it. The
+        yaml's flag is about this host's hardware: a profile with no device
+        plugged in turns the local driver off, and that is the very host a
+        remote sampler stands in on.
+        """
+        return True
+
     @field_validator("calibration_file", mode="before")
     @classmethod
     def _calibration_belongs_to_the_sampler(cls, _value):
