@@ -143,11 +143,15 @@ class SimFollower(BaseModel):
     URDF exports carry each joint and its limits. They do not carry the mate
     relation that ties two jaws to one servo, so the command is mapped through
     each joint's own range in the model.
+
+    Docs: https://solarian.dev/docs/simulation
     """
 
     model_config = ConfigDict(extra="ignore")
 
+    #: The MJCF joint the servo also drives.
     joint: str
+    #: ``1`` drives this joint against the servo's own direction.
     drive_mode: int = 0
 
 

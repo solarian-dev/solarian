@@ -39,6 +39,7 @@ PROJECT_FILES: Tuple[FileSpec, ...] = (
     FileSpec(Path("observation.py.tmpl"), Path("{package_name}/observation.py")),
     FileSpec(Path("settings.py.tmpl"), Path("{package_name}/settings.py")),
     FileSpec(Path("my_arm_module.py.tmpl"), Path("{package_name}/modules/my_arm_module.py")),
+    FileSpec(Path("dataset_op.py.tmpl"), Path("{package_name}/datasets/drop_short_episodes.py")),
     # conf/
     
     FileSpec(Path("conf/controller.yaml.tmpl"), Path("conf/controller.yaml")),
@@ -161,6 +162,7 @@ def _print_success(project_name: str, project_root: Path) -> None:
     print(f"  │   ├── observation.py")
     print(f"  │   ├── modules/my_arm_module.py")
     print(f"  │   ├── skills/__init__.py")
+    print(f"  │   └── datasets/drop_short_episodes.py")
     print(f"  └── conf/")
     print(f"      ├── robot.yaml")
     print(f"      ├── controller.yaml")
