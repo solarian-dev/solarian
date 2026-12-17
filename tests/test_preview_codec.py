@@ -12,6 +12,7 @@ import av
 import cv2
 import numpy as np
 import pytest
+from rich.console import Console
 
 from solarian.core import camera_packets
 from solarian.core.action import Action, ModuleAction
@@ -33,6 +34,7 @@ from solarian.core.preview_codec import (
 )
 from solarian.core.robot import Robot
 from solarian.core.server import RelayServer
+from solarian.utils.status_board import render_action_or_observation
 
 SHAPE = (120, 160, 3)
 
@@ -292,6 +294,21 @@ def test_the_robot_sends_jpeg_until_the_relay_says_it_reads_h264(schema, video_r
     assert second.data["video"] == {"cam.image": {"codec": "h264", "seq": 1, "key": True, "refresh": 0, "shape": [120, 160]}}
     assert third.data["video"]["cam.image"]["seq"] == 2 and not third.data["video"]["cam.image"]["key"]
     assert third.data["image_seq"] == 3, "the relay's confirmations still count every image message"
+
+
+def test_the_status_board_shows_a_video_preview_without_decoding_it(schema, video_robot):
+    """The robot's board renders the observation as sent, and one frame of
+    a stream is not a picture on its own."""
+    video_robot._relay_codecs = frozenset({"jpeg", "h264"})
+    preview = _obs(schema, 0)
+    video_robot.send_observation(preview)
+
+    console = Console(width=100)
+    with console.capture() as shown:
+        console.print(render_action_or_observation(preview))
+
+    assert "<compressed" in shown.get()
+    assert preview["cam"]["image"].compression_codec == "h264"
 
 
 def test_a_keyframe_asked_for_repeatedly_is_forced_once_per_round_trip(schema, video_robot):

@@ -236,10 +236,13 @@ def _uncompress_fields_for_display(module) -> None:
     An image or a mask only ever renders as its shape or its payload
     size, so decoding one here buys a string the board already knows. On
     a Pi that decode, at the refresh rate, costs more than the rest of
-    the table put together.
+    the table put together. An image the robot sent as a frame of its
+    camera's H.264 or H.265 stream cannot be decoded on its own at all.
     """
+    from solarian.core.data import ImageData, MaskData
+
     for _, field in module.items():
-        if field.compression_codec in ("jpeg", "png"):
+        if isinstance(field, (ImageData, MaskData)):
             continue
         field.uncompress()
 
