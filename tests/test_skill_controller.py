@@ -148,6 +148,7 @@ class TeleopCtrl(Controller):
         self._skill_registry = self._collect_controller_skills()
         self._relay = SimpleNamespace(generation=0)
         self._action_generation = 0
+        self._keyframes_wanted = ()
 
     def attach(self, module_class, name):
         """Add a controller-side module the way ``__init__``/``initialize`` do."""
